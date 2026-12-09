@@ -76,6 +76,12 @@
   .pbar .caps{flex:1;text-align:right;font-size:18px;letter-spacing:-2px;color:#555;overflow:hidden;white-space:nowrap}
   .pbar .caps.jg{font-size:13px;letter-spacing:0;font-family:"Batang","Noto Serif CJK KR",serif}
   .pbar .score{font-size:12px;color:var(--sub);white-space:nowrap}
+  .clock{font-family:Consolas,"D2Coding",monospace;font-size:20px;font-weight:700;padding:3px 10px;border-radius:7px;
+         background:#ece5d6;color:#5c5246;min-width:78px;text-align:center;flex:none}
+  .clock.run{background:#26302c;color:#fff}
+  .clock.low{background:var(--warn);color:#fff}
+  .tc{font-size:12.5px;color:var(--sub);margin:-4px 0 8px}
+  .badge.time{background:#e8efe9;color:var(--accent)}
   svg.board{width:100%;max-width:580px;height:auto;display:block;user-select:none;touch-action:manipulation}
   .side{display:flex;flex-direction:column;gap:12px}
   .roomhead{display:flex;align-items:center;gap:8px}
@@ -304,6 +310,7 @@ socket.on("lobby", d => {
       return `<div class="room-card">
         <div class="top"><span class="badge ${r.game_type}">${r.game_name}</span>
           <span class="name">${esc(r.name)}</span>
+          ${r.time_short ? `<span class="badge time">⏱ ${esc(r.time_short)}</span>` : ""}
           <span class="badge ${r.status==="playing"?"playing":""}">${st}</span></div>
         <div class="who">${p}</div>
         <div class="top"><span class="who" style="flex:1">👀 ${r.watchers}명</span>
@@ -358,8 +365,10 @@ $("#btnCopy").onclick = () => {
 /* ---------------------------------------------------------- 방 상태 그리기 */
 const myColor = () => room && room.colors.find(c => room.seats[c] && room.seats[c].uid === me.uid);
 
+let clockRecvAt = 0;
 socket.on("room_state", st => {
   room = st;
+  clockRecvAt = performance.now();
   const g = st.game;
   if (selected && !(g.legal[selected.join(",")])) selected = null;
   // 새 수가 두어지면 소리
@@ -396,6 +405,12 @@ function render(){
   }
   document.title = (room.status === "playing" && g.turn === mine ? "● 내 차례 · " : "") + room.name;
 
+  // 시간 제한 안내
+  const tcLabel = (room.time_options.find(o => o[0] === room.time_control) || [, ""])[1];
+  let tcEl = $("#tcInfo");
+  if (!tcEl) { tcEl = document.createElement("div"); tcEl.id = "tcInfo"; tcEl.className = "tc"; st.after(tcEl); }
+  tcEl.textContent = "⏱ 시간 제한: " + tcLabel + (room.time_control !== "none" && room.status === "waiting" ? " (시간이 다 되면 패배)" : "");
+
   // 버튼
   const A = [];
   if (room.status !== "playing") {
@@ -403,6 +418,8 @@ function render(){
     if (mine && room.status === "waiting") {
       const full = room.colors.every(c => room.seats[c]);
       A.push(`<button class="primary" data-a="start" ${full ? "" : "disabled"}>대국 시작</button>`);
+      A.push(`<select id="timeSel" title="시간 제한">${room.time_options.map(([k, label]) =>
+        `<option value="${k}" ${room.time_control === k ? "selected" : ""}>⏱ ${label}</option>`).join("")}</select>`);
       if (room.game_type === "janggi") {
         A.push(`<select id="setupSel" title="마·상 배치(차림)">${room.setup_options.map(o =>
           `<option ${g.setups[mine] === o ? "selected" : ""}>${o}</option>`).join("")}</select>`);
@@ -421,6 +438,8 @@ function render(){
   $("#actions").querySelectorAll("[data-a]").forEach(b => b.onclick = () => action(b.dataset.a));
   const sel = $("#setupSel");
   if (sel) sel.onchange = () => socket.emit("set_setup", { setup: sel.value });
+  const tsel = $("#timeSel");
+  if (tsel) tsel.onchange = () => socket.emit("set_time", { mode: tsel.value });
 
   // 제안(무르기/무승부)
   const o = room.offer, ob = $("#offerBox");
@@ -451,7 +470,28 @@ function render(){
   $("#hint").textContent = hint;
 
   paintHistory();
+  tickClocks();
 }
+
+/* ---------------------------------------------------------- 시계 표시
+   서버가 보낸 '남은 시간'에서, 받은 뒤 흐른 시간만큼 빼서 보여 줄 뿐입니다.
+   진짜 시간 초과 판정은 서버가 합니다. */
+function tickClocks(){
+  if (!room || !room.clock) return;
+  const c = room.clock, live = c.running && room.status === "playing";
+  document.querySelectorAll("[data-clock]").forEach(el => {
+    const color = el.dataset.clock;
+    let v = c.remaining[color];
+    const running = live && c.turn === color;
+    if (running) v -= (performance.now() - clockRecvAt) / 1000;
+    v = Math.max(0, v);
+    const m = Math.floor(v / 60), sec = Math.floor(v % 60);
+    el.textContent = c.per_move ? `${Math.ceil(v)}초` : `${m}:${String(sec).padStart(2, "0")}`;
+    const low = running && v <= (c.per_move ? 10 : 30);
+    el.className = "clock" + (low ? " low" : running ? " run" : "");
+  });
+}
+setInterval(tickClocks, 200);
 
 function action(a){
   if (a === "resign" && !confirm("정말 기권할까요?")) return;
@@ -471,7 +511,8 @@ function paintBar(el, color){
     ? `<span class="caps">${caps.map(p => CHESS_GLYPH[p[1]]).join("")}</span>`
     : `<span class="caps jg">${caps.map(p => `<span style="color:${p[0]==="c"?"var(--cho)":"var(--han)"}">${JG_TEXT[p]}</span>`).join(" ")}</span>`;
   const score = room.game_type === "janggi" ? `<span class="score">${g.score[color]}점</span>` : "";
-  el.innerHTML = `<span class="chip ${color}"></span><b>${names[color]}</b> ${who} ${capHTML} ${score}`;
+  const clock = room.clock ? `<span class="clock" data-clock="${color}"></span>` : "";
+  el.innerHTML = `<span class="chip ${color}"></span><b>${names[color]}</b> ${who} ${capHTML} ${score} ${clock}`;
   el.querySelectorAll("[data-sit]").forEach(b => b.onclick = () => socket.emit("sit", { color: b.dataset.sit }));
 }
 

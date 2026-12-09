@@ -32,6 +32,7 @@ from flask_socketio import SocketIO, emit, join_room, leave_room
 
 from chess_rules import ChessGame
 from janggi_rules import JanggiGame, SETUPS
+from clock import GameClock, TIME_CONTROLS
 
 
 def resource_path(rel):
@@ -75,6 +76,8 @@ class Room:
         self.chat = deque(maxlen=100)
         self.members = set()                             # 방에 있는 token (선수+관전)
         self.empty_since = None
+        self.time_control = "none"                       # 시간 제한 종류 (clock.py)
+        self.clock = None                                # 대국 중일 때만 GameClock
         self.game = self.new_game()
 
     def new_game(self):
@@ -107,6 +110,9 @@ class Room:
             "seats": seats, "spectators": spectators, "offer": self.offer,
             "undo_count": len(self.undo_stack),
             "setup_options": list(SETUPS) if self.game_type == "janggi" else [],
+            "time_control": self.time_control,
+            "time_options": [[k, v["label"]] for k, v in TIME_CONTROLS.items()],
+            "clock": self.clock.to_client() if self.clock else None,
             "game": self.game.to_client(),
         }
 
@@ -116,6 +122,7 @@ class Room:
             "game_name": GAME_NAMES[self.game_type], "status": self.status,
             "players": [users[t]["nick"] if t in users else None for t in self.seats.values()],
             "watchers": len(self.online_members()),
+            "time_short": TIME_CONTROLS[self.time_control]["short"],
         }
 
 
@@ -221,6 +228,8 @@ def finish_if_over(room):
     r = room.game.result
     if r and room.status == "playing":
         room.status = "finished"
+        if room.clock:
+            room.clock.stop()
         names = GAMES[room.game_type].color_names
         who = f"{names[r['winner']]} 승리" if r["winner"] else "무승부"
         system_msg(room, f"대국 종료 — {who} ({r['reason']})")
@@ -377,6 +386,20 @@ def on_set_setup(token, user, data):
     push_room(room)
 
 
+@socketio.on("set_time")
+@need_user
+def on_set_time(token, user, data):
+    room = my_room(user)
+    mode = data.get("mode")
+    if mode not in TIME_CONTROLS or room.status == "playing" or not room.color_of(token):
+        return
+    if mode != room.time_control:
+        room.time_control = mode
+        system_msg(room, f"{user['nick']}님이 시간 제한을 '{TIME_CONTROLS[mode]['label']}'(으)로 바꿨어요.")
+        push_room(room)
+        push_lobby()
+
+
 @socketio.on("start")
 @need_user
 def on_start(token, user, data):
@@ -387,6 +410,8 @@ def on_start(token, user, data):
         return notify("상대가 앉아야 시작할 수 있어요.")
     room.game = room.new_game()
     room.status, room.undo_stack, room.offer = "playing", [], None
+    room.clock = (GameClock(room.time_control, room.colors, room.game.turn)
+                  if room.time_control != "none" else None)
     names = room.game.color_names
     first, second = room.colors
     system_msg(room, f"대국 시작! {names[first]} {users[room.seats[first]]['nick']} vs "
@@ -407,6 +432,7 @@ def on_rematch(token, user, data):
     if room.game_type == "janggi":
         room.setups = {"c": room.setups["h"], "h": room.setups["c"]}
     room.status, room.undo_stack, room.offer = "waiting", [], None
+    room.clock = None
     room.game = room.new_game()
     system_msg(room, "색을 바꿔서 새 판을 준비했어요. '대국 시작'을 눌러 주세요.")
     push_room(room)
@@ -428,32 +454,61 @@ def on_move(token, user, data):
     room, color = playing_color(token, user)
     if room.game.turn != color:
         return notify("상대 차례예요.")
+    if check_timeout(room):
+        return
     frm = [int(x) for x in data["from"]][:2]
     to = [int(x) for x in data["to"]][:2]
     snapshot = room.game.clone()                 # 무르기를 위해 두기 전 판을 저장
     ok, err = room.game.move(frm, to, data.get("promo"))
     if not ok:
         return notify(err)
-    room.undo_stack.append(snapshot)
-    room.offer = None
-    finish_if_over(room)
-    push_room(room)
+    after_turn(room, snapshot)
 
 
 @socketio.on("pass")
 @need_user
 def on_pass(token, user, data):
     room, color = playing_color(token, user)
-    if room.game_type != "janggi" or room.game.turn != color:
+    if room.game_type != "janggi" or room.game.turn != color or check_timeout(room):
         return
     snapshot = room.game.clone()
     ok, err = room.game.pass_turn()
     if not ok:
         return notify(err)
+    after_turn(room, snapshot)
+
+
+def after_turn(room, snapshot):
+    """수를 두거나 한수 쉼을 한 뒤 공통 처리: 무르기 저장, 시계 넘기기, 종료 확인."""
     room.undo_stack.append(snapshot)
     room.offer = None
+    if room.clock and not room.game.result:
+        room.clock.switch(room.game.turn)
     finish_if_over(room)
     push_room(room)
+
+
+def check_timeout(room):
+    """시간이 다 됐으면 대국을 끝내고 True. 두는 순간과 백그라운드 감시 양쪽에서 부른다."""
+    if room.status != "playing" or not room.clock:
+        return False
+    loser = room.clock.flagged()
+    if not loser:
+        return False
+    names = room.game.color_names
+    winner = [c for c in room.colors if c != loser][0]
+    if room.game_type == "chess" and not has_mating_material(room.game, winner):
+        room.game.end(None, f"{names[loser]} 시간 초과 — 상대가 체크메이트할 기물이 없어 무승부")
+    else:
+        room.game.end(winner, f"{names[loser]} 시간 초과")
+    finish_if_over(room)
+    push_room(room)
+    return True
+
+
+def has_mating_material(game, color):
+    """체스 규칙: 시간 초과라도 이긴 쪽에 킹만 남았으면 무승부."""
+    return any(p and p[0] == color and p[1] != "K" for row in game.board for p in row)
 
 
 @socketio.on("resign")
@@ -526,6 +581,8 @@ def on_respond(token, user, data):
             for _ in range(plies - 1):
                 room.undo_stack.pop()
             room.game = room.undo_stack.pop()
+            if room.clock:
+                room.clock.restart_turn(room.game.turn)
             system_msg(room, f"무르기 승낙 — {plies}수 되돌렸어요.")
     push_room(room)
 
@@ -588,7 +645,18 @@ def cleanup_loop():
                 push_lobby()
 
 
+def clock_loop():
+    """0.5초마다 시간 초과된 대국이 있는지 확인 (아무도 수를 안 둬도 끝나도록)."""
+    while True:
+        socketio.sleep(0.5)
+        with lock:
+            for room in list(rooms.values()):
+                if room.clock and room.status == "playing":
+                    check_timeout(room)
+
+
 socketio.start_background_task(cleanup_loop)
+socketio.start_background_task(clock_loop)
 
 
 # ====================================================================== 실행
