@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>사무실 보드게임 · 체스 / 장기</title>
+<title>사무실 보드게임 · 체스 / 장기 / 오목</title>
 <!-- 사내망은 외부 CDN이 막혀 있을 수 있어서, socket.io 클라이언트를 서버가 직접 보내 줍니다 -->
 <script src="/static/socket.io.min.js"></script>
 <style>
@@ -83,6 +83,11 @@
   .tc{font-size:12.5px;color:var(--sub);margin:-4px 0 8px}
   .badge.time{background:#e8efe9;color:var(--accent)}
   .badge.solo{background:#efe7f7;color:#5b3f86}
+  .badge.omok{background:#e9e9e9;color:#333}
+  .matchbox{display:flex;align-items:center;gap:10px;background:#fff6e0;border:1px solid #efd9a0;border-radius:10px;padding:10px 12px;margin-bottom:12px}
+  .spinner{width:18px;height:18px;border-radius:50%;border:3px solid #ead9b0;border-top-color:var(--gold);animation:spin .8s linear infinite;flex:none}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .qinfo{color:var(--sub);font-size:12.5px;margin:-6px 0 12px}
   .thinking{font-size:12.5px;color:var(--accent);animation:blink 1s infinite}
   @keyframes blink{50%{opacity:.35}}
   svg.board{width:100%;max-width:580px;height:auto;display:block;user-select:none;touch-action:manipulation}
@@ -113,14 +118,21 @@
          padding:9px 16px;border-radius:20px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:30}
   #toast.show{opacity:.95}
 
+  header button,#conn{white-space:nowrap}
   @media (max-width:900px){
     #lobby,#room{grid-template-columns:1fr}
+  }
+  @media (max-width:600px){
+    header{gap:8px;padding:9px 12px}
+    header h1{font-size:15px;white-space:nowrap}
+    header h1 .sub,#btnSound .lbl{display:none}
+    main{padding:12px}
   }
 </style>
 </head>
 <body>
 <header>
-  <h1>♞ 사무실 보드게임 <span style="opacity:.6;font-weight:400">체스 · 장기</span></h1>
+  <h1>♞ 사무실 보드게임 <span class="sub" style="opacity:.6;font-weight:400">체스 · 장기 · 오목</span></h1>
   <span class="sp"></span>
   <span id="conn"><span class="dot"></span>연결 중…</span>
   <button id="btnSound" title="내 차례 알림음">🔔 소리 켬</button>
@@ -136,6 +148,7 @@
         <div class="seg" id="gameSeg">
           <button data-g="chess" class="on">♚ 체스</button>
           <button data-g="janggi">漢 장기</button>
+          <button data-g="omok">● 오목</button>
         </div>
         <div class="seg" id="modeSeg">
           <button data-m="duo" class="on">👥 같이 하기</button>
@@ -146,6 +159,13 @@
         </select>
         <input id="roomName" placeholder="방 이름 (비우면 자동)" maxlength="20" style="flex:1;min-width:150px">
         <button class="primary" id="btnCreate">방 만들기</button>
+        <button id="btnQuick" title="같은 게임을 기다리는 사람과 바로 대국">⚡ 빠른 대전</button>
+      </div>
+      <div class="qinfo" id="queueInfo"></div>
+      <div class="matchbox hidden" id="matchBox">
+        <div class="spinner"></div>
+        <div style="flex:1"><b id="matchTitle">상대를 찾는 중…</b><div class="hint" id="matchSub" style="margin:0"></div></div>
+        <button id="btnCancelMatch">취소</button>
       </div>
       <h2>대국방 목록</h2>
       <div class="rooms" id="roomList"></div>
@@ -288,7 +308,7 @@ $("#btnNick").onclick = () => showLogin(!!password);
 $("#btnSound").onclick = () => {
   soundOn = !soundOn; store.set("bg_sound", soundOn ? "on" : "off"); paintSound();
 };
-function paintSound(){ $("#btnSound").textContent = soundOn ? "🔔 소리 켬" : "🔕 소리 끔"; }
+function paintSound(){ $("#btnSound").innerHTML = soundOn ? "🔔<span class='lbl'> 소리 켬</span>" : "🔕<span class='lbl'> 소리 끔</span>"; }
 paintSound();
 
 function show(which){
@@ -306,6 +326,24 @@ socket.on("notice", d => toast(d.text));
 document.querySelectorAll("#gameSeg button").forEach(b => b.onclick = () => {
   gameType = b.dataset.g;
   document.querySelectorAll("#gameSeg button").forEach(x => x.classList.toggle("on", x === b));
+});
+const GAME_LABEL = { chess: "체스", janggi: "장기", omok: "오목" };
+let queueStart = 0, queueTimer = null, queuedGame = null;
+$("#btnQuick").onclick = () => socket.emit("quick_match", { game_type: gameType });
+$("#btnCancelMatch").onclick = () => socket.emit("cancel_match");
+socket.on("queue_status", d => {
+  queuedGame = d ? d.game_type : null;
+  $("#matchBox").classList.toggle("hidden", !d);
+  $("#btnQuick").disabled = !!d;
+  clearInterval(queueTimer);
+  if (!d) { queueStart = 0; return; }
+  if (!queueStart) queueStart = Date.now();
+  const paint = () => {
+    const sec = Math.floor((Date.now() - queueStart) / 1000);
+    $("#matchTitle").textContent = `${GAME_LABEL[d.game_type]} 상대를 찾는 중… ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+    $("#matchSub").textContent = "같은 게임으로 빠른 대전을 누른 사람이 생기면 바로 시작해요. 이 화면을 메신저로 알려 보세요!";
+  };
+  paint(); queueTimer = setInterval(paint, 1000);
 });
 let playMode = "duo";
 document.querySelectorAll("#modeSeg button").forEach(b => b.onclick = () => {
@@ -330,6 +368,7 @@ socket.on("lobby", d => {
         <div class="top"><span class="badge ${r.game_type}">${r.game_name}</span>
           <span class="name">${esc(r.name)}</span>
           ${r.solo ? `<span class="badge solo">🤖 혼자</span>` : ""}
+          ${r.rule_short ? `<span class="badge omok">${esc(r.rule_short)}</span>` : ""}
           ${r.time_short ? `<span class="badge time">⏱ ${esc(r.time_short)}</span>` : ""}
           <span class="badge ${r.status==="playing"?"playing":""}">${st}</span></div>
         <div class="who">${p}</div>
@@ -340,6 +379,9 @@ socket.on("lobby", d => {
   }
   list.querySelectorAll("[data-join]").forEach(b => b.onclick = () => socket.emit("join_room", { room_id: b.dataset.join }));
   $("#onlineList").textContent = `접속 중 ${d.online.length}명: ${d.online.join(", ")}`;
+  const q = d.queue || {};
+  const waiting = Object.entries(q).filter(([, n]) => n > 0).map(([g, n]) => `${GAME_LABEL[g]} ${n}명`);
+  $("#queueInfo").textContent = waiting.length ? `⚡ 빠른 대전 대기 중: ${waiting.join(" · ")}` : "";
 });
 
 /* ---------------------------------------------------------- 채팅 */
@@ -370,17 +412,25 @@ document.querySelectorAll(".chat form").forEach(f => f.onsubmit = e => {
 
 /* ---------------------------------------------------------- 방 입장/퇴장 */
 socket.on("joined", d => { show("room"); history.replaceState(null, "", "#room=" + d.room_id); lastHistLen = -1; });
-socket.on("left", () => { room = null; selected = null; show("lobby"); history.replaceState(null, "", location.pathname); document.title = "사무실 보드게임 · 체스 / 장기"; });
+socket.on("left", () => { room = null; selected = null; show("lobby"); history.replaceState(null, "", location.pathname); document.title = "사무실 보드게임 · 체스 / 장기 / 오목"; });
 $("#btnLeave").onclick = () => {
   if (room && room.status === "playing" && myColor() && !confirm("대국 중에 나가면 기권 처리돼요. 나갈까요?")) return;
   socket.emit("leave_room");
 };
-$("#btnCopy").onclick = () => {
-  const url = location.href;
-  (navigator.clipboard ? navigator.clipboard.writeText(url) : Promise.reject())
-    .then(() => toast("방 링크를 복사했어요. 메신저로 보내 보세요!"))
-    .catch(() => prompt("이 주소를 복사해서 보내 주세요", url));
-};
+$("#btnCopy").onclick = () => copyText(location.href, "방 링크를 복사했어요. 메신저로 보내 보세요!");
+
+/* navigator.clipboard 는 https 나 localhost 에서만 동작합니다.
+   사내망 http:// 접속에서는 막히므로 옛 방식(execCommand)으로 대신합니다. (기존 오목 코드에서 가져옴) */
+async function copyText(text, okMsg){
+  try { await navigator.clipboard.writeText(text); return toast(okMsg); } catch (e) {}
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+  document.body.appendChild(ta); ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (e) {}
+  document.body.removeChild(ta);
+  ok ? toast(okMsg) : prompt("이 주소를 복사해서 보내 주세요", text);
+}
 
 /* ---------------------------------------------------------- 방 상태 그리기 */
 const myColor = () => room && room.colors.find(c => room.seats[c] && room.seats[c].uid === me.uid);
@@ -400,7 +450,7 @@ socket.on("room_state", st => {
 function render(){
   if (!room) return;
   const g = room.game, mine = myColor(), names = room.color_names;
-  const flip = mine === room.colors[1];                 // 나중에 두는 쪽이면 판을 뒤집어 내 말이 아래로
+  const flip = mine === room.colors[1] && room.game_type !== "omok";   // 나중에 두는 쪽이면 판을 뒤집어 내 말이 아래로 (오목은 그대로)
   const bottom = flip ? room.colors[1] : room.colors[0];
   const top = room.colors.find(c => c !== bottom);
 
@@ -411,7 +461,9 @@ function render(){
 
   paintBar($("#barTop"), top);
   paintBar($("#barBottom"), bottom);
-  if (room.game_type === "chess") drawChess(flip); else drawJanggi(flip);
+  if (room.game_type === "chess") drawChess(flip);
+  else if (room.game_type === "janggi") drawJanggi(flip);
+  else drawOmok();
 
   // 상태 줄
   const st = $("#status");
@@ -430,7 +482,8 @@ function render(){
   const tcLabel = (room.time_options.find(o => o[0] === room.time_control) || [, ""])[1];
   let tcEl = $("#tcInfo");
   if (!tcEl) { tcEl = document.createElement("div"); tcEl.id = "tcInfo"; tcEl.className = "tc"; st.after(tcEl); }
-  tcEl.textContent = "⏱ 시간 제한: " + tcLabel + (room.time_control !== "none" && room.status === "waiting" ? " (시간이 다 되면 패배)" : "");
+  const ruleLabel = room.game_type === "omok" ? "  ·  📏 " + (room.omok_rules.find(o => o[0] === room.omok_rule) || [, ""])[1] : "";
+  tcEl.textContent = "⏱ 시간 제한: " + tcLabel + ruleLabel + (room.time_control !== "none" && room.status === "waiting" ? " (시간이 다 되면 패배)" : "");
 
   // 버튼
   const A = [];
@@ -444,6 +497,10 @@ function render(){
         A.push(`<button data-swap="${other}">${names[other]}(으)로 바꾸기</button>`);
         A.push(`<select id="aiSel" title="컴퓨터 실력">${room.ai_levels.map(([k, label]) =>
           `<option value="${k}" ${room.ai_level === k ? "selected" : ""}>🤖 ${label}</option>`).join("")}</select>`);
+      }
+      if (room.game_type === "omok") {
+        A.push(`<select id="ruleSel" title="오목 규칙">${room.omok_rules.map(([k, label]) =>
+          `<option value="${k}" ${room.omok_rule === k ? "selected" : ""}>📏 ${label}</option>`).join("")}</select>`);
       }
       A.push(`<select id="timeSel" title="시간 제한">${room.time_options.map(([k, label]) =>
         `<option value="${k}" ${room.time_control === k ? "selected" : ""}>⏱ ${label}</option>`).join("")}</select>`);
@@ -468,6 +525,8 @@ function render(){
   $("#actions").querySelectorAll("[data-swap]").forEach(b => b.onclick = () => socket.emit("sit", { color: b.dataset.swap }));
   const asel = $("#aiSel");
   if (asel) asel.onchange = () => socket.emit("set_ai_level", { level: asel.value });
+  const rsel = $("#ruleSel");
+  if (rsel) rsel.onchange = () => socket.emit("set_rule", { rule: rsel.value });
   const tsel = $("#timeSel");
   if (tsel) tsel.onchange = () => socket.emit("set_time", { mode: tsel.value });
 
@@ -496,6 +555,8 @@ function render(){
   if (!mine && room.status !== "playing") hint = "위·아래 빈 자리의 [앉기]를 눌러 대국에 참가하세요. 앉지 않으면 관전합니다.";
   else if (room.status === "waiting" && mine && room.ai_level) hint = "컴퓨터와 연습하는 방이에요. 색과 실력을 고르고 [대국 시작]을 누르세요. 무르기는 언제든 바로 돼요.";
   else if (room.status === "waiting" && mine) hint = room.colors.every(c => room.seats[c]) ? "둘 다 앉았어요. [대국 시작]을 누르세요." : "상대가 앉기를 기다리는 중이에요. 🔗 링크를 메신저로 보내 보세요.";
+  else if (room.status === "playing" && mine && room.game_type === "omok")
+    hint = room.omok_rule === "renju" ? "빈 곳을 눌러 돌을 놓으세요. 흑 차례에 ✕ 표시된 곳은 금수(삼삼·장목)예요." : "빈 곳을 눌러 돌을 놓으세요. 자유 오목이라 금수가 없어요.";
   else if (room.status === "playing" && mine) hint = "내 말을 누르면 갈 수 있는 곳이 점으로 표시돼요.";
   if (room.game_type === "janggi" && room.status === "waiting" && mine) hint += " 차림(마·상 배치)은 시작 전에 고를 수 있어요.";
   $("#hint").textContent = hint;
@@ -556,7 +617,8 @@ function paintHistory(){
     for (let i = 0; i < h.length; i += 2)
       html += `<div><span class="no">${i/2+1}.</span>${esc(h[i])}&nbsp;&nbsp;&nbsp;${esc(h[i+1] || "")}</div>`;
   } else {
-    h.forEach((m, i) => html += `<div><span class="no">${i+1}.</span><span style="color:${i%2?"var(--han)":"var(--cho)"}">${esc(m)}</span></div>`);
+    const cols = room.game_type === "omok" ? ["#222", "#888"] : ["var(--cho)", "var(--han)"];
+    h.forEach((m, i) => html += `<div><span class="no">${i+1}.</span><span style="color:${cols[i % 2]}">${esc(m)}</span></div>`);
   }
   box.innerHTML = html; box.scrollTop = box.scrollHeight;
 }
@@ -591,6 +653,7 @@ const S = 64, M = 22;
 
 function drawChess(flip){
   const g = room.game, svg = $("#board"), W = S * 8 + M * 2;
+  svg.onmousemove = svg.onmouseleave = null;
   svg.setAttribute("viewBox", `0 0 ${W} ${W}`);
   const V = (r, c) => flip ? [7 - r, 7 - c] : [r, c];     // 판 좌표 → 화면 좌표
   const xy = (r, c) => { const [vr, vc] = V(r, c); return [M + vc * S, M + vr * S]; };
@@ -666,6 +729,7 @@ function octagon(cx, cy, rad){
 
 function drawJanggi(flip){
   const g = room.game, svg = $("#board");
+  svg.onmousemove = svg.onmouseleave = null;
   const W = JM * 2 + G * 8, H = JM * 2 + G * 9;
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   const xy = (r, c) => { const vr = flip ? 9 - r : r, vc = flip ? 8 - c : c; return [JM + vc * G, JM + vr * G]; };
@@ -707,6 +771,75 @@ function drawJanggi(flip){
     if (vr < 0 || vr > 9 || vc < 0 || vc > 8) return;
     if (Math.hypot(p.x - (JM + vc * G), p.y - (JM + vr * G)) > G * 0.5) return;
     onCell(flip ? 9 - vr : vr, flip ? 8 - vc : vc);
+  };
+}
+
+/* ---------------------------------------------------------- 오목 판
+   기존 오목은 캔버스(고정 680px)였는데, 휴대폰에서도 화면에 맞게 줄어들도록 SVG로 옮겼습니다. */
+const OG = 40, OM = 34, ON = 15;
+let omokHover = null;
+
+function drawOmok(){
+  const g = room.game, svg = $("#board"), W = OM * 2 + OG * (ON - 1);
+  svg.setAttribute("viewBox", `0 0 ${W} ${W}`);
+  const xy = (r, c) => [OM + c * OG, OM + r * OG];
+  let s = `<defs>
+    <radialGradient id="stB" cx="35%" cy="32%" r="70%"><stop offset="0" stop-color="#7d7d7d"/><stop offset=".45" stop-color="#2b2b2b"/><stop offset="1" stop-color="#000"/></radialGradient>
+    <radialGradient id="stW" cx="35%" cy="32%" r="75%"><stop offset="0" stop-color="#fff"/><stop offset=".55" stop-color="#f2f2f2"/><stop offset="1" stop-color="#c4c4c4"/></radialGradient>
+    <linearGradient id="wood" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#E8C88A"/><stop offset=".5" stop-color="#DFB86F"/><stop offset="1" stop-color="#D2A557"/></linearGradient></defs>`;
+  s += `<rect width="${W}" height="${W}" rx="10" fill="url(#wood)"/>`;
+  for (let i = 0; i < ON; i++) {
+    const [x0, y0] = xy(i, 0), [x1] = xy(i, ON - 1), [cx, cy0] = xy(0, i), [, cy1] = xy(ON - 1, i);
+    s += `<line x1="${x0}" y1="${y0}" x2="${x1}" y2="${y0}" stroke="rgba(60,40,15,.78)" stroke-width="1"/>`;
+    s += `<line x1="${cx}" y1="${cy0}" x2="${cx}" y2="${cy1}" stroke="rgba(60,40,15,.78)" stroke-width="1"/>`;
+    s += `<text x="${cx}" y="${OM - 18}" font-size="11" fill="rgba(70,48,18,.85)" text-anchor="middle">${String.fromCharCode(65 + i)}</text>`;
+    s += `<text x="${OM - 20}" y="${y0 + 4}" font-size="11" fill="rgba(70,48,18,.85)" text-anchor="middle">${ON - i}</text>`;
+  }
+  s += `<rect x="${OM}" y="${OM}" width="${OG * (ON - 1)}" height="${OG * (ON - 1)}" fill="none" stroke="rgba(60,40,15,.85)" stroke-width="2"/>`;
+  [[3, 3], [3, 11], [11, 3], [11, 11], [7, 7]].forEach(([r, c]) => { const [x, y] = xy(r, c); s += `<circle cx="${x}" cy="${y}" r="4" fill="rgba(50,32,10,.9)"/>`; });
+
+  const rad = OG * 0.44;
+  for (let r = 0; r < ON; r++) for (let c = 0; c < ON; c++) {
+    const p = g.board[r][c]; if (!p) continue;
+    const [x, y] = xy(r, c);
+    s += `<circle cx="${x + 1.5}" cy="${y + 2}" r="${rad}" fill="rgba(0,0,0,.24)"/>`;
+    s += `<circle cx="${x}" cy="${y}" r="${rad}" fill="url(#${p === "b" ? "stB" : "stW"})" stroke="${p === "b" ? "rgba(0,0,0,.6)" : "rgba(120,120,120,.6)"}"/>`;
+  }
+  (g.forbidden || []).forEach(([r, c]) => {
+    const [x, y] = xy(r, c), h = OG * 0.21;
+    s += `<path d="M${x - h} ${y - h}L${x + h} ${y + h}M${x + h} ${y - h}L${x - h} ${y + h}" stroke="#D13438" stroke-width="2.6" stroke-linecap="round"/>`;
+  });
+  if (g.last_move && !g.win_line) { const [x, y] = xy(...g.last_move[0]); s += `<circle cx="${x}" cy="${y}" r="${OG * 0.3}" fill="none" stroke="#E23B2E" stroke-width="2.4"/>`; }
+  if (g.win_line) {
+    const a = xy(...g.win_line[0]), b = xy(...g.win_line[g.win_line.length - 1]);
+    s += `<line x1="${a[0]}" y1="${a[1]}" x2="${b[0]}" y2="${b[1]}" stroke="#E23B2E" stroke-width="4" stroke-linecap="round"/>`;
+  }
+  s += `<g id="omokHover"></g>`;
+  svg.innerHTML = s;
+
+  const cellAt = e => {
+    const p = svgPoint(svg, e);
+    const c = Math.round((p.x - OM) / OG), r = Math.round((p.y - OM) / OG);
+    return r < 0 || r >= ON || c < 0 || c >= ON ? null : [r, c];
+  };
+  const canPlace = (r, c) => room.status === "playing" && g.turn === myColor() && !g.board[r][c]
+    && !(g.forbidden || []).some(f => f[0] === r && f[1] === c);
+  const paintHover = () => {
+    const el = $("#omokHover"); if (!el) return;
+    if (!omokHover || !canPlace(...omokHover)) { el.innerHTML = ""; return; }
+    const [x, y] = xy(...omokHover);
+    el.innerHTML = `<circle cx="${x}" cy="${y}" r="${rad}" fill="url(#${myColor() === "b" ? "stB" : "stW"})" opacity=".4"/>`;
+  };
+  paintHover();
+  svg.onmousemove = e => { omokHover = cellAt(e); paintHover(); };
+  svg.onmouseleave = () => { omokHover = null; paintHover(); };
+  svg.onclick = e => {
+    const cell = cellAt(e); if (!cell) return;
+    const [r, c] = cell;
+    if (room.status !== "playing" || g.turn !== myColor() || g.board[r][c]) return;
+    if ((g.forbidden || []).some(f => f[0] === r && f[1] === c)) return toast("금수 자리예요 (삼삼 또는 장목).");
+    omokHover = null;
+    socket.emit("move", { from: null, to: [r, c] });
   };
 }
 

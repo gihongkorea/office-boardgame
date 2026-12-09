@@ -20,6 +20,7 @@ import os
 import sys
 import time
 import uuid
+import random
 import socket
 import argparse
 import threading
@@ -34,6 +35,8 @@ from chess_rules import ChessGame
 from janggi_rules import JanggiGame, SETUPS
 from clock import GameClock, TIME_CONTROLS
 import ai
+import omok_ai
+from omok_rules import OmokGame, RULES as OMOK_RULES
 
 
 def resource_path(rel):
@@ -49,19 +52,21 @@ socketio = SocketIO(app, async_mode="threading", cors_allowed_origins="*",
                     ping_interval=20, ping_timeout=40)
 
 PASSWORD = os.environ.get("GAME_PASSWORD", "")
-GAMES = {"chess": ChessGame, "janggi": JanggiGame}
-GAME_NAMES = {"chess": "체스", "janggi": "장기"}
+GAMES = {"chess": ChessGame, "janggi": JanggiGame, "omok": OmokGame}
+GAME_NAMES = {"chess": "체스", "janggi": "장기", "omok": "오목"}
 MAX_ROOMS = 40
 OFFLINE_GRACE = 90          # 새로고침·잠깐 끊김은 90초까지 자리 유지
 CLAIM_AFTER = 60            # 대국 중 상대가 60초 넘게 끊기면 승리 선언 가능
 AI = "AI"                   # 컴퓨터가 앉은 자리에는 사람 token 대신 이 표시를 넣는다
 ai_gate = threading.Semaphore(1)   # AI 계산은 한 번에 하나만 (다른 대국이 느려지지 않게)
+CHAT_BURST, CHAT_REFILL = 4, 1.0   # 채팅: 4마디까지 연달아, 이후 1초에 1마디씩 (토큰 버킷)
 
 lock = threading.RLock()    # 여러 요청이 동시에 와도 상태가 꼬이지 않게
 users = {}                  # token -> {"uid","nick","sid","room","online","offline_since","last_chat"}
 sid_token = {}              # 소켓 연결 id -> token
 rooms = {}                  # room_id -> Room
 lobby_chat = deque(maxlen=60)
+match_queue = {g: [] for g in GAMES}   # 빠른 대전 대기열: 게임 종류 -> [token, ...] (먼저 온 순서)
 
 
 # ====================================================================== 방
@@ -82,12 +87,15 @@ class Room:
         self.time_control = "none"                       # 시간 제한 종류 (clock.py)
         self.clock = None                                # 대국 중일 때만 GameClock
         self.ai_level = None                             # 혼자 하기 방이면 "easy"/"normal"/"hard"
+        self.omok_rule = "renju"                         # 오목: renju(금수 있음) / free(자유)
         self.ai_thinking = False
         self.game = self.new_game()
 
     def new_game(self):
         if self.game_type == "janggi":
             return JanggiGame(self.setups["c"], self.setups["h"])
+        if self.game_type == "omok":
+            return OmokGame(self.omok_rule)
         return ChessGame()
 
     def color_of(self, token):
@@ -124,6 +132,8 @@ class Room:
             "ai_level": self.ai_level,
             "ai_levels": [[k, v["label"]] for k, v in ai.LEVELS.items()],
             "ai_thinking": self.ai_thinking,
+            "omok_rule": self.omok_rule,
+            "omok_rules": [[k, v["label"]] for k, v in OMOK_RULES.items()],
             "game": self.game.to_client(),
         }
 
@@ -135,6 +145,7 @@ class Room:
             "solo": bool(self.ai_level),
             "watchers": len(self.online_members()),
             "time_short": TIME_CONTROLS[self.time_control]["short"],
+            "rule_short": OMOK_RULES[self.omok_rule]["short"] if self.game_type == "omok" else "",
         }
 
 
@@ -151,7 +162,8 @@ def now_hm():
 
 def lobby_state():
     online = [u["nick"] for u in users.values() if u["online"]]
-    return {"rooms": [r.lobby_info() for r in rooms.values()], "online": online}
+    return {"rooms": [r.lobby_info() for r in rooms.values()], "online": online,
+            "queue": {g: len(q) for g, q in match_queue.items()}}
 
 
 def push_lobby():
@@ -203,14 +215,18 @@ def clean_text(s, limit):
 
 
 def enter_room(token, user, room):
+    """요청한 사람이 아니어도(빠른 대전 상대) 쓸 수 있게 sid로 직접 방에 넣는다."""
+    remove_from_queue(token)
     leave_current_room(token, user, announce=True)
     user["room"] = room.id
     room.members.add(token)
     room.empty_since = None
-    leave_room("lobby")
-    join_room(room.id)
-    emit("joined", {"room_id": room.id})
-    emit("chat_history", {"scope": "room", "messages": list(room.chat)})
+    sid = user.get("sid")
+    if sid:
+        socketio.server.leave_room(sid, "lobby", namespace="/")
+        socketio.server.enter_room(sid, room.id, namespace="/")
+        socketio.emit("joined", {"room_id": room.id}, to=sid)
+        socketio.emit("chat_history", {"scope": "room", "messages": list(room.chat)}, to=sid)
     system_msg(room, f"{user['nick']}님이 들어왔어요.")
     push_room(room)
     push_lobby()
@@ -308,6 +324,7 @@ def on_disconnect(*_):
         if not user or user.get("sid") != request.sid:
             return
         user.update(online=False, offline_since=time.time(), sid=None)
+        remove_from_queue(token)
         room = rooms.get(user.get("room"))
         if room:
             if not room.online_members():
@@ -445,6 +462,21 @@ def on_set_ai_level(token, user, data):
     push_lobby()
 
 
+@socketio.on("set_rule")
+@need_user
+def on_set_rule(token, user, data):
+    room = my_room(user)
+    rule = data.get("rule")
+    if room.game_type != "omok" or rule not in OMOK_RULES or room.status == "playing" or not room.color_of(token):
+        return
+    if rule != room.omok_rule:
+        room.omok_rule = rule
+        room.game = room.new_game()
+        system_msg(room, f"{user['nick']}님이 규칙을 '{OMOK_RULES[rule]['label']}'(으)로 바꿨어요.")
+        push_room(room)
+        push_lobby()
+
+
 @socketio.on("start")
 @need_user
 def on_start(token, user, data):
@@ -453,6 +485,10 @@ def on_start(token, user, data):
         return
     if None in room.seats.values():
         return notify("상대가 앉아야 시작할 수 있어요.")
+    start_game(room)
+
+
+def start_game(room):
     room.game = room.new_game()
     room.status, room.undo_stack, room.offer = "playing", [], None
     room.clock = (GameClock(room.time_control, room.colors, room.game.turn)
@@ -502,7 +538,7 @@ def on_move(token, user, data):
         return notify("상대 차례예요.")
     if check_timeout(room):
         return
-    frm = [int(x) for x in data["from"]][:2]
+    frm = None if room.game_type == "omok" else [int(x) for x in data["from"]][:2]
     to = [int(x) for x in data["to"]][:2]
     snapshot = room.game.clone()                 # 무르기를 위해 두기 전 판을 저장
     ok, err = room.game.move(frm, to, data.get("promo"))
@@ -554,7 +590,8 @@ def ai_worker(room_id, game_ref, ply):
                 if not still_valid(room, game_ref, ply):
                     return
                 snapshot, level = game_ref.clone(), room.ai_level
-            answer = ai.choose_move(snapshot, level)    # ← 오래 걸리는 부분 (잠금 밖)
+            brain = omok_ai if snapshot.game_type == "omok" else ai
+            answer = brain.choose_move(snapshot, level)  # ← 오래 걸리는 부분 (잠금 밖)
         socketio.sleep(max(0.0, 0.6 - (time.monotonic() - started)))   # 너무 빨리 두면 어색해서
         with lock:
             room = rooms.get(room_id)
@@ -660,7 +697,8 @@ def ai_answer_offer(room, kind, requester):
     """연습용이니 무르기는 언제나 받아 주고, 무승부는 컴퓨터가 불리할 때만 받는다."""
     ai_color = [c for c in room.colors if c != requester][0]
     if kind == "draw":
-        if ai.wants_draw(room.game, ai_color):
+        brain = omok_ai if room.game_type == "omok" else ai
+        if brain.wants_draw(room.game, ai_color):
             room.game.end(None, "합의 무승부")
             finish_if_over(room)
         else:
@@ -725,9 +763,8 @@ def on_chat(token, user, data):
     text = clean_text(data.get("text"), 200)
     if not text:
         return
-    if time.time() - user.get("last_chat", 0) < 0.4:     # 도배 방지
-        return
-    user["last_chat"] = time.time()
+    if not chat_allowed(user):
+        return notify("너무 빨라요. 잠시 후 다시 보내 주세요.")
     msg = {"nick": user["nick"], "uid": user["uid"], "text": text, "time": now_hm(), "system": False}
     room = rooms.get(user.get("room"))
     if room:
@@ -736,6 +773,81 @@ def on_chat(token, user, data):
     else:
         lobby_chat.append(msg)
         socketio.emit("chat", {"scope": "lobby", **msg}, to="lobby")
+
+
+def chat_allowed(user):
+    """토큰 버킷: 토큰을 4개까지 모아 두고 1초마다 1개씩 채운다.
+    평소엔 몇 마디 연달아 말할 수 있고, 계속 도배하면 막힌다."""
+    now = time.monotonic()
+    tokens, last = user.get("chat_bucket", (CHAT_BURST, now))
+    tokens = min(CHAT_BURST, tokens + (now - last) / CHAT_REFILL)
+    if tokens < 1:
+        user["chat_bucket"] = (tokens, now)
+        return False
+    user["chat_bucket"] = (tokens - 1, now)
+    return True
+
+
+# ====================================================================== 빠른 대전
+@socketio.on("quick_match")
+@need_user
+def on_quick_match(token, user, data):
+    game_type = data.get("game_type")
+    if game_type not in GAMES:
+        return
+    if user.get("room"):
+        return notify("방에서 나온 뒤에 빠른 대전을 눌러 주세요.")
+    remove_from_queue(token, quiet=True)
+    match_queue[game_type].append(token)
+    user["queue"] = game_type
+    run_matchmaking(game_type)
+
+
+@socketio.on("cancel_match")
+@need_user
+def on_cancel_match(token, user, data):
+    remove_from_queue(token)
+
+
+def remove_from_queue(token, quiet=False):
+    user = users.get(token)
+    gt = user.get("queue") if user else None
+    if not gt:
+        return
+    if token in match_queue[gt]:
+        match_queue[gt].remove(token)
+    user["queue"] = None
+    if not quiet:
+        if user.get("sid"):
+            socketio.emit("queue_status", None, to=user["sid"])
+        push_lobby()
+
+
+def run_matchmaking(game_type):
+    """같은 게임을 기다리는 사람이 둘 이상이면 먼저 온 두 명을 짝지어 바로 대국을 시작한다.
+    (전체 잠금 안에서 '꺼내기 + 방 만들기'를 한 번에 해서 한 사람이 두 방에 들어가는 일이 없다)"""
+    q = match_queue[game_type]
+    q[:] = [t for t in q if users.get(t, {}).get("online")]      # 그새 나간 사람 정리
+    while len(q) >= 2:
+        a, b = q.pop(0), q.pop(0)
+        for t in (a, b):
+            users[t]["queue"] = None
+        names = [users[a]["nick"], users[b]["nick"]]
+        room = Room(uuid.uuid4().hex[:6], f"빠른 대전 · {names[0]} vs {names[1]}", game_type)
+        rooms[room.id] = room
+        pair = [a, b]
+        random.shuffle(pair)                                     # 선(先)은 무작위
+        room.seats[room.colors[0]], room.seats[room.colors[1]] = pair
+        for t in (a, b):
+            if users[t].get("sid"):
+                socketio.emit("queue_status", None, to=users[t]["sid"])
+            enter_room(t, users[t], room)
+        system_msg(room, "⚡ 빠른 대전으로 매칭됐어요! 바로 시작합니다.")
+        start_game(room)
+    for t in q:                                                  # 남은 사람에게 대기 상태 알림
+        if users[t].get("sid"):
+            socketio.emit("queue_status", {"game_type": game_type, "count": len(q)}, to=users[t]["sid"])
+    push_lobby()
 
 
 # ====================================================================== 청소 (백그라운드)
