@@ -1,0 +1,655 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>사무실 보드게임 · 체스 / 장기</title>
+<!-- 사내망은 외부 CDN이 막혀 있을 수 있어서, socket.io 클라이언트를 서버가 직접 보내 줍니다 -->
+<script src="/static/socket.io.min.js"></script>
+<style>
+  :root{
+    --bg:#f3eee4; --panel:#fffdf8; --line:#e2d9c8; --ink:#2b2622; --sub:#7a7066;
+    --accent:#2f5d50; --accent2:#3f7a69; --warn:#b3412f; --gold:#c9962c;
+    --cho:#1d5fb8; --han:#c0392b;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+       font-family:"Malgun Gothic","Apple SD Gothic Neo","Noto Sans KR",sans-serif;font-size:14px}
+  button{font:inherit;cursor:pointer;border:1px solid var(--line);background:#fff;color:var(--ink);
+         border-radius:8px;padding:7px 12px}
+  button:hover{border-color:var(--accent2)}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button.primary:hover{background:var(--accent2)}
+  button.danger{color:var(--warn);border-color:#e7c3bb}
+  button:disabled{opacity:.45;cursor:default}
+  input,select{font:inherit;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink)}
+  header{display:flex;align-items:center;gap:12px;padding:10px 18px;background:#26302c;color:#f3eee4}
+  header h1{font-size:16px;margin:0;font-weight:700;letter-spacing:-.3px}
+  header .sp{flex:1}
+  header button{background:transparent;color:#f3eee4;border-color:#4a5752;padding:5px 10px}
+  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#999;margin-right:5px;vertical-align:middle}
+  .dot.on{background:#4caf50}
+  main{max-width:1180px;margin:0 auto;padding:18px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px}
+  .panel h2{font-size:14px;margin:0 0 10px;color:var(--sub);font-weight:700}
+  .hidden{display:none!important}
+
+  /* 대기실 */
+  #lobby{display:grid;grid-template-columns:1fr 340px;gap:16px}
+  .create{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
+  .seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+  .seg button{border:0;border-radius:0;padding:7px 14px}
+  .seg button.on{background:var(--accent);color:#fff}
+  .rooms{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px}
+  .room-card{border:1px solid var(--line);border-radius:10px;padding:12px;background:#fff;display:flex;flex-direction:column;gap:6px}
+  .room-card .top{display:flex;align-items:center;gap:6px}
+  .badge{font-size:12px;padding:2px 8px;border-radius:20px;background:#ece5d6;color:#5c5246;white-space:nowrap}
+  .badge.chess{background:#e3e9f3;color:#33507a}
+  .badge.janggi{background:#f5e3d8;color:#8a3b22}
+  .badge.playing{background:#fdebd0;color:#9a5b00}
+  .room-card .name{font-weight:700;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .room-card .who{color:var(--sub)}
+  .empty{color:var(--sub);padding:24px;text-align:center}
+
+  /* 채팅 */
+  .chat{display:flex;flex-direction:column;height:100%;min-height:260px}
+  .msgs{flex:1;overflow-y:auto;border:1px solid var(--line);border-radius:8px;background:#fff;padding:8px;min-height:180px}
+  .msg{margin:3px 0;line-height:1.45;word-break:break-all}
+  .msg .t{color:#b0a698;font-size:11px;margin-left:4px}
+  .msg .n{font-weight:700;margin-right:6px}
+  .msg.me .n{color:var(--accent)}
+  .msg.sys{color:var(--sub);font-size:12.5px}
+  .chat form{display:flex;gap:6px;margin-top:8px}
+  .chat input{flex:1;min-width:0}
+  .online{color:var(--sub);font-size:12.5px;margin-top:8px;line-height:1.5}
+
+  /* 대국실 */
+  #room{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:16px;align-items:start}
+  .board-wrap{display:flex;flex-direction:column;gap:8px;align-items:center}
+  .pbar{width:100%;max-width:580px;display:flex;align-items:center;gap:10px;background:var(--panel);
+        border:1px solid var(--line);border-radius:10px;padding:8px 12px;min-height:46px}
+  .pbar.turn{border-color:var(--gold);box-shadow:0 0 0 2px #f1dca8}
+  .chip{width:22px;height:22px;border-radius:50%;flex:none;border:2px solid #555}
+  .chip.w{background:#fff}.chip.b{background:#222}
+  .chip.c{background:var(--cho);border-color:var(--cho)}.chip.h{background:var(--han);border-color:var(--han)}
+  .pbar .nick{font-weight:700}
+  .pbar .caps{flex:1;text-align:right;font-size:18px;letter-spacing:-2px;color:#555;overflow:hidden;white-space:nowrap}
+  .pbar .caps.jg{font-size:13px;letter-spacing:0;font-family:"Batang","Noto Serif CJK KR",serif}
+  .pbar .score{font-size:12px;color:var(--sub);white-space:nowrap}
+  svg.board{width:100%;max-width:580px;height:auto;display:block;user-select:none;touch-action:manipulation}
+  .side{display:flex;flex-direction:column;gap:12px}
+  .roomhead{display:flex;align-items:center;gap:8px}
+  .roomhead .title{font-weight:700;font-size:15px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .status{font-size:15px;font-weight:700;margin-bottom:8px}
+  .status.check{color:var(--warn)}
+  .actions{display:flex;gap:6px;flex-wrap:wrap}
+  .offer{background:#fff6e0;border:1px solid #efd9a0;border-radius:8px;padding:10px;margin-top:10px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+  .offer span{flex:1;min-width:140px}
+  .result{background:#eaf3ef;border:1px solid #bcd9cc;border-radius:8px;padding:10px;margin-top:10px}
+  .result b{font-size:15px}
+  .history{max-height:150px;overflow-y:auto;font-family:Consolas,"D2Coding",monospace;font-size:13px;
+           background:#fff;border:1px solid var(--line);border-radius:8px;padding:6px 8px;line-height:1.6}
+  .history .no{color:#b0a698;display:inline-block;width:32px}
+  .watchers{color:var(--sub);font-size:12.5px;margin-top:6px}
+  .hint{color:var(--sub);font-size:12.5px;margin-top:6px;line-height:1.5}
+  #roomChat .msgs{height:230px;flex:none}
+
+  /* 모달 / 알림 */
+  .modal{position:fixed;inset:0;background:rgba(30,26,22,.45);display:flex;align-items:center;justify-content:center;z-index:20}
+  .modal .box{background:var(--panel);border-radius:14px;padding:22px;width:min(360px,92vw);display:flex;flex-direction:column;gap:10px}
+  .modal h3{margin:0 0 4px}
+  .promo{display:flex;gap:8px;justify-content:center}
+  .promo button{font-size:34px;width:62px;height:62px;padding:0;font-family:"Segoe UI Symbol","DejaVu Sans",sans-serif}
+  #toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);background:#26302c;color:#fff;
+         padding:9px 16px;border-radius:20px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:30}
+  #toast.show{opacity:.95}
+
+  @media (max-width:900px){
+    #lobby,#room{grid-template-columns:1fr}
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>♞ 사무실 보드게임 <span style="opacity:.6;font-weight:400">체스 · 장기</span></h1>
+  <span class="sp"></span>
+  <span id="conn"><span class="dot"></span>연결 중…</span>
+  <button id="btnSound" title="내 차례 알림음">🔔 소리 켬</button>
+  <button id="btnNick" title="닉네임 바꾸기">👤 <span id="myNick">-</span></button>
+</header>
+
+<main>
+  <!-- ===================== 대기실 ===================== -->
+  <section id="lobby" class="hidden">
+    <div class="panel">
+      <h2>새 대국방 만들기</h2>
+      <div class="create">
+        <div class="seg" id="gameSeg">
+          <button data-g="chess" class="on">♚ 체스</button>
+          <button data-g="janggi">漢 장기</button>
+        </div>
+        <input id="roomName" placeholder="방 이름 (비우면 자동)" maxlength="20" style="flex:1;min-width:150px">
+        <button class="primary" id="btnCreate">방 만들기</button>
+      </div>
+      <h2>대국방 목록</h2>
+      <div class="rooms" id="roomList"></div>
+    </div>
+    <div class="panel chat" id="lobbyChat">
+      <h2>대기실 대화</h2>
+      <div class="msgs"></div>
+      <form><input placeholder="메시지 입력 후 Enter" maxlength="200"><button class="primary">보내기</button></form>
+      <div class="online" id="onlineList"></div>
+    </div>
+  </section>
+
+  <!-- ===================== 대국실 ===================== -->
+  <section id="room" class="hidden">
+    <div class="board-wrap">
+      <div class="pbar" id="barTop"></div>
+      <svg class="board" id="board"></svg>
+      <div class="pbar" id="barBottom"></div>
+    </div>
+    <div class="side">
+      <div class="panel">
+        <div class="roomhead">
+          <span class="badge" id="roomBadge"></span>
+          <span class="title" id="roomTitle"></span>
+          <button id="btnCopy" title="이 방 링크 복사">🔗 링크</button>
+          <button id="btnLeave">나가기</button>
+        </div>
+        <div class="watchers" id="watchers"></div>
+      </div>
+      <div class="panel">
+        <div class="status" id="status"></div>
+        <div class="actions" id="actions"></div>
+        <div id="offerBox"></div>
+        <div id="resultBox"></div>
+        <div class="hint" id="hint"></div>
+      </div>
+      <div class="panel">
+        <h2>기보</h2>
+        <div class="history" id="history"></div>
+      </div>
+      <div class="panel chat" id="roomChat">
+        <h2>대국실 대화</h2>
+        <div class="msgs"></div>
+        <form><input placeholder="메시지 입력 후 Enter" maxlength="200"><button class="primary">보내기</button></form>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- 로그인 -->
+<div class="modal hidden" id="loginModal">
+  <form class="box" id="loginForm">
+    <h3>닉네임을 정해 주세요</h3>
+    <input id="nickInput" maxlength="12" placeholder="예) 기획팀 홍길동" autocomplete="off">
+    <div id="pwRow" class="hidden">
+      <input id="pwInput" type="password" placeholder="접속 비밀번호" style="width:100%">
+      <div id="pwErr" class="hint" style="color:var(--warn)"></div>
+    </div>
+    <button class="primary">입장하기</button>
+  </form>
+</div>
+
+<!-- 체스 승진 -->
+<div class="modal hidden" id="promoModal">
+  <div class="box">
+    <h3>폰 승진 — 무엇으로 바꿀까요?</h3>
+    <div class="promo" id="promoBtns"></div>
+    <button id="promoCancel">취소</button>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+/* =====================================================================
+   브라우저 쪽은 "화면 그리기 + 클릭을 서버에 전달" 만 합니다.
+   규칙 판단(합법수, 체크, 외통)은 모두 파이썬 서버가 해서 보내 줍니다.
+   ===================================================================== */
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
+const store = {
+  get(k){ try{ return localStorage.getItem(k) }catch(e){ return null } },
+  set(k,v){ try{ localStorage.setItem(k,v) }catch(e){} },
+};
+
+let me = { token: store.get("bg_token"), uid: null, nick: store.get("bg_nick") || "" };
+let password = store.get("bg_pw") || "";
+let room = null;          // 서버가 보낸 방 상태
+let selected = null;      // 내가 고른 말 [r,c]
+let pendingPromo = null;
+let gameType = "chess";
+let soundOn = store.get("bg_sound") !== "off";
+let lastHistLen = -1;
+
+const socket = io({ transports: ["polling", "websocket"] });
+
+/* ---------------------------------------------------------- 접속 */
+function hello(){
+  socket.emit("hello", { token: me.token, nick: me.nick, password });
+}
+socket.on("connect", () => {
+  setConn(true);
+  if (me.nick) hello(); else showLogin();
+});
+socket.on("disconnect", () => setConn(false));
+socket.on("need_hello", hello);
+socket.on("auth_required", d => {
+  showLogin(true);
+  $("#pwErr").textContent = d.wrong ? "비밀번호가 맞지 않아요." : "";
+});
+socket.on("welcome", d => {
+  me = { ...me, ...d };
+  store.set("bg_token", d.token); store.set("bg_nick", d.nick);
+  $("#myNick").textContent = d.nick;
+  $("#loginModal").classList.add("hidden");
+  if (!room) {
+    show("lobby");
+    const m = location.hash.match(/room=(\w+)/);       // 링크로 들어온 경우 바로 입장
+    if (m) socket.emit("join_room", { room_id: m[1] });
+  }
+});
+function setConn(on){
+  $("#conn").innerHTML = `<span class="dot ${on?"on":""}"></span>${on?"연결됨":"다시 연결 중…"}`;
+}
+function showLogin(needPw){
+  $("#loginModal").classList.remove("hidden");
+  $("#nickInput").value = me.nick;
+  if (needPw) $("#pwRow").classList.remove("hidden");
+  setTimeout(() => (me.nick && needPw ? $("#pwInput") : $("#nickInput")).focus(), 50);
+}
+$("#loginForm").onsubmit = e => {
+  e.preventDefault();
+  const n = $("#nickInput").value.trim();
+  if (!n) return;
+  me.nick = n; store.set("bg_nick", n);
+  if (!$("#pwRow").classList.contains("hidden")) { password = $("#pwInput").value; store.set("bg_pw", password); }
+  hello();
+};
+$("#btnNick").onclick = () => showLogin(!!password);
+$("#btnSound").onclick = () => {
+  soundOn = !soundOn; store.set("bg_sound", soundOn ? "on" : "off"); paintSound();
+};
+function paintSound(){ $("#btnSound").textContent = soundOn ? "🔔 소리 켬" : "🔕 소리 끔"; }
+paintSound();
+
+function show(which){
+  $("#lobby").classList.toggle("hidden", which !== "lobby");
+  $("#room").classList.toggle("hidden", which !== "room");
+}
+let toastTimer;
+function toast(t){
+  const el = $("#toast"); el.textContent = t; el.classList.add("show");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
+}
+socket.on("notice", d => toast(d.text));
+
+/* ---------------------------------------------------------- 대기실 */
+document.querySelectorAll("#gameSeg button").forEach(b => b.onclick = () => {
+  gameType = b.dataset.g;
+  document.querySelectorAll("#gameSeg button").forEach(x => x.classList.toggle("on", x === b));
+});
+$("#btnCreate").onclick = () => socket.emit("create_room", { game_type: gameType, name: $("#roomName").value });
+
+socket.on("lobby", d => {
+  const list = $("#roomList");
+  if (!d.rooms.length) {
+    list.innerHTML = `<div class="empty">아직 방이 없어요. 첫 대국방을 만들어 보세요!</div>`;
+  } else {
+    list.innerHTML = d.rooms.map(r => {
+      const p = r.players.map(n => n ? esc(n) : "<i>빈 자리</i>").join(" vs ");
+      const st = {waiting:"대기 중", playing:"대국 중", finished:"종료"}[r.status];
+      return `<div class="room-card">
+        <div class="top"><span class="badge ${r.game_type}">${r.game_name}</span>
+          <span class="name">${esc(r.name)}</span>
+          <span class="badge ${r.status==="playing"?"playing":""}">${st}</span></div>
+        <div class="who">${p}</div>
+        <div class="top"><span class="who" style="flex:1">👀 ${r.watchers}명</span>
+          <button class="primary" data-join="${esc(r.id)}">${r.status==="waiting" && r.players.includes(null) ? "참가하기" : "들어가기"}</button></div>
+      </div>`;
+    }).join("");
+  }
+  list.querySelectorAll("[data-join]").forEach(b => b.onclick = () => socket.emit("join_room", { room_id: b.dataset.join }));
+  $("#onlineList").textContent = `접속 중 ${d.online.length}명: ${d.online.join(", ")}`;
+});
+
+/* ---------------------------------------------------------- 채팅 */
+function chatBox(scope){ return $(scope === "room" ? "#roomChat .msgs" : "#lobbyChat .msgs"); }
+function addMsg(scope, m){
+  const box = chatBox(scope);
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  const div = document.createElement("div");
+  if (m.system) { div.className = "msg sys"; div.textContent = "· " + m.text; }
+  else {
+    div.className = "msg" + (m.uid === me.uid ? " me" : "");
+    div.innerHTML = `<span class="n">${esc(m.nick)}</span>${esc(m.text)}<span class="t">${esc(m.time)}</span>`;
+  }
+  box.appendChild(div);
+  if (atBottom || m.uid === me.uid) box.scrollTop = box.scrollHeight;
+}
+socket.on("chat_history", d => { chatBox(d.scope).innerHTML = ""; d.messages.forEach(m => addMsg(d.scope, m)); });
+socket.on("chat", d => {
+  addMsg(d.scope, d);
+  if (!d.system && d.uid !== me.uid && document.hidden) beep(660, .06);
+});
+document.querySelectorAll(".chat form").forEach(f => f.onsubmit = e => {
+  e.preventDefault();
+  const inp = f.querySelector("input");
+  if (inp.value.trim()) socket.emit("chat", { text: inp.value });
+  inp.value = "";
+});
+
+/* ---------------------------------------------------------- 방 입장/퇴장 */
+socket.on("joined", d => { show("room"); history.replaceState(null, "", "#room=" + d.room_id); lastHistLen = -1; });
+socket.on("left", () => { room = null; selected = null; show("lobby"); history.replaceState(null, "", location.pathname); document.title = "사무실 보드게임 · 체스 / 장기"; });
+$("#btnLeave").onclick = () => {
+  if (room && room.status === "playing" && myColor() && !confirm("대국 중에 나가면 기권 처리돼요. 나갈까요?")) return;
+  socket.emit("leave_room");
+};
+$("#btnCopy").onclick = () => {
+  const url = location.href;
+  (navigator.clipboard ? navigator.clipboard.writeText(url) : Promise.reject())
+    .then(() => toast("방 링크를 복사했어요. 메신저로 보내 보세요!"))
+    .catch(() => prompt("이 주소를 복사해서 보내 주세요", url));
+};
+
+/* ---------------------------------------------------------- 방 상태 그리기 */
+const myColor = () => room && room.colors.find(c => room.seats[c] && room.seats[c].uid === me.uid);
+
+socket.on("room_state", st => {
+  room = st;
+  const g = st.game;
+  if (selected && !(g.legal[selected.join(",")])) selected = null;
+  // 새 수가 두어지면 소리
+  if (lastHistLen >= 0 && g.history.length > lastHistLen && soundOn) beep(g.check ? 880 : 520, .08);
+  lastHistLen = g.history.length;
+  render();
+});
+
+function render(){
+  if (!room) return;
+  const g = room.game, mine = myColor(), names = room.color_names;
+  const flip = mine === room.colors[1];                 // 나중에 두는 쪽이면 판을 뒤집어 내 말이 아래로
+  const bottom = flip ? room.colors[1] : room.colors[0];
+  const top = room.colors.find(c => c !== bottom);
+
+  $("#roomBadge").className = "badge " + room.game_type;
+  $("#roomBadge").textContent = room.game_name;
+  $("#roomTitle").textContent = room.name;
+  $("#watchers").textContent = room.spectators.length ? "관전: " + room.spectators.join(", ") : "관전자 없음";
+
+  paintBar($("#barTop"), top);
+  paintBar($("#barBottom"), bottom);
+  if (room.game_type === "chess") drawChess(flip); else drawJanggi(flip);
+
+  // 상태 줄
+  const st = $("#status");
+  st.className = "status";
+  if (room.status === "waiting") st.textContent = "대국 준비 중";
+  else if (room.status === "finished") st.textContent = "대국 종료";
+  else {
+    const who = room.seats[g.turn] ? room.seats[g.turn].nick : "";
+    st.textContent = `${names[g.turn]} 차례 (${who})` + (g.turn === mine ? " — 내 차례!" : "");
+    if (g.check) { st.textContent += room.game_type === "chess" ? "  체크!" : "  장군!"; st.className = "status check"; }
+  }
+  document.title = (room.status === "playing" && g.turn === mine ? "● 내 차례 · " : "") + room.name;
+
+  // 버튼
+  const A = [];
+  if (room.status !== "playing") {
+    if (mine) A.push(`<button data-a="stand">자리에서 일어나기</button>`);
+    if (mine && room.status === "waiting") {
+      const full = room.colors.every(c => room.seats[c]);
+      A.push(`<button class="primary" data-a="start" ${full ? "" : "disabled"}>대국 시작</button>`);
+      if (room.game_type === "janggi") {
+        A.push(`<select id="setupSel" title="마·상 배치(차림)">${room.setup_options.map(o =>
+          `<option ${g.setups[mine] === o ? "selected" : ""}>${o}</option>`).join("")}</select>`);
+      }
+    }
+    if (mine && room.status === "finished") A.push(`<button class="primary" data-a="rematch">한 판 더 (색 바꾸기)</button>`);
+  } else if (mine) {
+    A.push(`<button data-a="undo" ${room.undo_count ? "" : "disabled"}>무르기 요청</button>`);
+    A.push(`<button data-a="draw">무승부 제안</button>`);
+    if (room.game_type === "janggi") A.push(`<button data-a="pass" ${g.turn === mine && g.can_pass ? "" : "disabled"}>한수 쉼</button>`);
+    A.push(`<button class="danger" data-a="resign">기권</button>`);
+    const opp = room.seats[room.colors.find(c => c !== mine)];
+    if (opp && !opp.online) A.push(`<button data-a="claim" title="상대가 1분 넘게 접속이 끊기면 누를 수 있어요">상대 접속 끊김 → 승리 선언</button>`);
+  }
+  $("#actions").innerHTML = A.join("");
+  $("#actions").querySelectorAll("[data-a]").forEach(b => b.onclick = () => action(b.dataset.a));
+  const sel = $("#setupSel");
+  if (sel) sel.onchange = () => socket.emit("set_setup", { setup: sel.value });
+
+  // 제안(무르기/무승부)
+  const o = room.offer, ob = $("#offerBox");
+  if (o && room.status === "playing") {
+    const label = o.kind === "draw" ? "무승부" : "무르기";
+    const from = room.seats[o.from] ? room.seats[o.from].nick : names[o.from];
+    if (mine && mine !== o.from) ob.innerHTML = `<div class="offer"><span><b>${esc(from)}</b>님이 ${label}를 요청했어요.</span>
+        <button class="primary" data-r="1">수락</button><button data-r="0">거절</button></div>`;
+    else if (mine === o.from) ob.innerHTML = `<div class="offer"><span>${label} 요청 중… 상대의 답을 기다려요.</span><button data-c>취소</button></div>`;
+    else ob.innerHTML = `<div class="offer"><span>${esc(from)}님이 ${label}를 요청했어요.</span></div>`;
+    ob.querySelectorAll("[data-r]").forEach(b => b.onclick = () => socket.emit("respond", { accept: b.dataset.r === "1" }));
+    ob.querySelectorAll("[data-c]").forEach(b => b.onclick = () => socket.emit("cancel_offer"));
+  } else ob.innerHTML = "";
+
+  // 결과
+  const r = g.result, rb = $("#resultBox");
+  if (r && room.status === "finished") {
+    const head = r.winner ? `${names[r.winner]} ${esc(room.seats[r.winner] ? room.seats[r.winner].nick : "")} 승리!` : "무승부";
+    rb.innerHTML = `<div class="result"><b>${head}</b><br>${esc(r.reason)}</div>`;
+  } else rb.innerHTML = "";
+
+  // 도움말
+  let hint = "";
+  if (!mine && room.status !== "playing") hint = "위·아래 빈 자리의 [앉기]를 눌러 대국에 참가하세요. 앉지 않으면 관전합니다.";
+  else if (room.status === "waiting" && mine) hint = room.colors.every(c => room.seats[c]) ? "둘 다 앉았어요. [대국 시작]을 누르세요." : "상대가 앉기를 기다리는 중이에요. 🔗 링크를 메신저로 보내 보세요.";
+  else if (room.status === "playing" && mine) hint = "내 말을 누르면 갈 수 있는 곳이 점으로 표시돼요.";
+  if (room.game_type === "janggi" && room.status === "waiting" && mine) hint += " 차림(마·상 배치)은 시작 전에 고를 수 있어요.";
+  $("#hint").textContent = hint;
+
+  paintHistory();
+}
+
+function action(a){
+  if (a === "resign" && !confirm("정말 기권할까요?")) return;
+  if (a === "undo" || a === "draw") return socket.emit("offer", { kind: a });
+  socket.emit(a);
+}
+
+function paintBar(el, color){
+  const s = room.seats[color], g = room.game, names = room.color_names;
+  const turn = room.status === "playing" && g.turn === color;
+  el.className = "pbar" + (turn ? " turn" : "");
+  let who;
+  if (s) who = `<span class="dot ${s.online ? "on" : ""}"></span><span class="nick">${esc(s.nick)}</span>${s.uid === me.uid ? " <span class='badge'>나</span>" : ""}`;
+  else who = room.status === "playing" ? "<i>빈 자리</i>" : `<i style="color:var(--sub)">빈 자리</i> <button class="primary" data-sit="${color}">앉기</button>`;
+  const caps = g.captured[color] || [];
+  const capHTML = room.game_type === "chess"
+    ? `<span class="caps">${caps.map(p => CHESS_GLYPH[p[1]]).join("")}</span>`
+    : `<span class="caps jg">${caps.map(p => `<span style="color:${p[0]==="c"?"var(--cho)":"var(--han)"}">${JG_TEXT[p]}</span>`).join(" ")}</span>`;
+  const score = room.game_type === "janggi" ? `<span class="score">${g.score[color]}점</span>` : "";
+  el.innerHTML = `<span class="chip ${color}"></span><b>${names[color]}</b> ${who} ${capHTML} ${score}`;
+  el.querySelectorAll("[data-sit]").forEach(b => b.onclick = () => socket.emit("sit", { color: b.dataset.sit }));
+}
+
+function paintHistory(){
+  const h = room.game.history, box = $("#history");
+  if (!h.length) { box.innerHTML = "<span style='color:var(--sub)'>아직 둔 수가 없어요</span>"; return; }
+  let html = "";
+  if (room.game_type === "chess") {
+    for (let i = 0; i < h.length; i += 2)
+      html += `<div><span class="no">${i/2+1}.</span>${esc(h[i])}&nbsp;&nbsp;&nbsp;${esc(h[i+1] || "")}</div>`;
+  } else {
+    h.forEach((m, i) => html += `<div><span class="no">${i+1}.</span><span style="color:${i%2?"var(--han)":"var(--cho)"}">${esc(m)}</span></div>`);
+  }
+  box.innerHTML = html; box.scrollTop = box.scrollHeight;
+}
+
+/* ---------------------------------------------------------- 판 클릭 처리 (공통) */
+function onCell(r, c){
+  const g = room.game, mine = myColor();
+  if (room.status !== "playing" || g.turn !== mine) return;
+  const key = r + "," + c;
+  if (selected) {
+    const targets = g.legal[selected.join(",")] || [];
+    const t = targets.find(x => x[0] === r && x[1] === c);
+    if (t) {
+      const from = selected; selected = null;
+      if (t[2]) return askPromo(from, [r, c]);      // 체스 폰 승진
+      socket.emit("move", { from, to: [r, c] });
+      return render();
+    }
+  }
+  selected = g.legal[key] ? [r, c] : null;
+  render();
+}
+
+function svgPoint(svg, evt){
+  const p = svg.createSVGPoint(); p.x = evt.clientX; p.y = evt.clientY;
+  return p.matrixTransform(svg.getScreenCTM().inverse());
+}
+
+/* ---------------------------------------------------------- 체스 판 */
+const CHESS_GLYPH = { K:"♚︎", Q:"♛︎", R:"♜︎", B:"♝︎", N:"♞︎", P:"♟︎" };
+const S = 64, M = 22;
+
+function drawChess(flip){
+  const g = room.game, svg = $("#board"), W = S * 8 + M * 2;
+  svg.setAttribute("viewBox", `0 0 ${W} ${W}`);
+  const V = (r, c) => flip ? [7 - r, 7 - c] : [r, c];     // 판 좌표 → 화면 좌표
+  const xy = (r, c) => { const [vr, vc] = V(r, c); return [M + vc * S, M + vr * S]; };
+  let s = `<rect x="0" y="0" width="${W}" height="${W}" rx="10" fill="#5b4636"/>`;
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+    const [x, y] = xy(r, c);
+    s += `<rect x="${x}" y="${y}" width="${S}" height="${S}" fill="${(r + c) % 2 ? "#b58863" : "#f0d9b5"}"/>`;
+  }
+  const tint = (r, c, color) => { const [x, y] = xy(r, c); return `<rect x="${x}" y="${y}" width="${S}" height="${S}" fill="${color}"/>`; };
+  if (g.last_move) g.last_move.forEach(([r, c]) => s += tint(r, c, "rgba(205,210,60,.45)"));
+  if (selected) s += tint(selected[0], selected[1], "rgba(60,140,110,.55)");
+  if (g.check) {
+    for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++)
+      if (g.board[r][c] === g.turn + "K") { const [x, y] = xy(r, c);
+        s += `<rect x="${x}" y="${y}" width="${S}" height="${S}" fill="url(#chk)"/>`; }
+  }
+  // 좌표 글자
+  for (let i = 0; i < 8; i++) {
+    const [, y] = xy(i, 0), [x] = xy(0, i);
+    s += `<text x="${M/2}" y="${y + S/2 + 4}" font-size="12" fill="#e8d8c3" text-anchor="middle">${8 - i}</text>`;
+    s += `<text x="${x + S/2}" y="${W - 6}" font-size="12" fill="#e8d8c3" text-anchor="middle">${"abcdefgh"[i]}</text>`;
+  }
+  // 말
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+    const p = g.board[r][c]; if (!p) continue;
+    const [x, y] = xy(r, c), white = p[0] === "w";
+    s += `<text x="${x + S/2}" y="${y + S*0.78}" font-size="${S*0.78}" text-anchor="middle"
+      font-family="Segoe UI Symbol,DejaVu Sans,Noto Sans Symbols2,sans-serif"
+      fill="${white ? "#fbfbf8" : "#1f1f1f"}" stroke="${white ? "#2a2a2a" : "#000"}" stroke-width="${white ? 1.6 : 0.8}"
+      paint-order="stroke" style="pointer-events:none">${CHESS_GLYPH[p[1]]}</text>`;
+  }
+  // 갈 수 있는 곳
+  if (selected) (g.legal[selected.join(",")] || []).forEach(([r, c]) => {
+    const [x, y] = xy(r, c);
+    s += g.board[r][c] || (g.board[selected[0]][selected[1]][1] === "P" && c !== selected[1])
+      ? `<circle cx="${x + S/2}" cy="${y + S/2}" r="${S*0.44}" fill="none" stroke="rgba(30,90,70,.6)" stroke-width="5"/>`
+      : `<circle cx="${x + S/2}" cy="${y + S/2}" r="${S*0.15}" fill="rgba(30,90,70,.55)"/>`;
+  });
+  s = `<defs><radialGradient id="chk"><stop offset="0" stop-color="rgba(230,40,30,.9)"/><stop offset="1" stop-color="rgba(230,40,30,0)"/></radialGradient></defs>` + s;
+  svg.innerHTML = s;
+  svg.onclick = e => {
+    const p = svgPoint(svg, e);
+    const vc = Math.floor((p.x - M) / S), vr = Math.floor((p.y - M) / S);
+    if (vr < 0 || vr > 7 || vc < 0 || vc > 7) return;
+    const [r, c] = flip ? [7 - vr, 7 - vc] : [vr, vc];
+    onCell(r, c);
+  };
+}
+
+function askPromo(from, to){
+  pendingPromo = { from, to };
+  const color = room.game.turn;
+  $("#promoBtns").innerHTML = ["Q", "R", "B", "N"].map(k =>
+    `<button data-p="${k}" style="color:${color === "w" ? "#888" : "#111"}">${CHESS_GLYPH[k]}</button>`).join("");
+  $("#promoBtns").querySelectorAll("button").forEach(b => b.onclick = () => {
+    socket.emit("move", { ...pendingPromo, promo: b.dataset.p });
+    $("#promoModal").classList.add("hidden");
+  });
+  $("#promoModal").classList.remove("hidden");
+}
+$("#promoCancel").onclick = () => { $("#promoModal").classList.add("hidden"); render(); };
+
+/* ---------------------------------------------------------- 장기 판 */
+const JG_TEXT = { cK:"楚", hK:"漢", cR:"車", hR:"車", cC:"包", hC:"包", cN:"馬", hN:"馬",
+                  cE:"象", hE:"象", cA:"士", hA:"士", cP:"卒", hP:"兵" };
+const G = 58, JM = 38;
+
+function octagon(cx, cy, rad){
+  const pts = [];
+  for (let i = 0; i < 8; i++) { const a = Math.PI / 8 + i * Math.PI / 4; pts.push((cx + rad * Math.cos(a)).toFixed(1) + "," + (cy + rad * Math.sin(a)).toFixed(1)); }
+  return pts.join(" ");
+}
+
+function drawJanggi(flip){
+  const g = room.game, svg = $("#board");
+  const W = JM * 2 + G * 8, H = JM * 2 + G * 9;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const xy = (r, c) => { const vr = flip ? 9 - r : r, vc = flip ? 8 - c : c; return [JM + vc * G, JM + vr * G]; };
+  let s = `<rect x="0" y="0" width="${W}" height="${H}" rx="10" fill="#e6bf7e"/>`;
+  s += `<rect x="6" y="6" width="${W-12}" height="${H-12}" rx="7" fill="none" stroke="#b8894a" stroke-width="2"/>`;
+  const line = (a, b) => { const [x1, y1] = xy(...a), [x2, y2] = xy(...b);
+    return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#5a3d1e" stroke-width="1.4"/>`; };
+  for (let r = 0; r < 10; r++) s += line([r, 0], [r, 8]);
+  for (let c = 0; c < 9; c++) s += line([0, c], [9, c]);
+  s += line([0, 3], [2, 5]) + line([0, 5], [2, 3]) + line([7, 3], [9, 5]) + line([7, 5], [9, 3]);   // 궁성 X
+
+  // 마지막 수 표시
+  if (g.last_move) g.last_move.forEach(([r, c], i) => { const [x, y] = xy(r, c);
+    s += `<circle cx="${x}" cy="${y}" r="${G*0.46}" fill="${i ? "rgba(255,240,120,.55)" : "none"}" stroke="rgba(160,120,0,.7)" stroke-width="2" stroke-dasharray="${i ? "" : "4 3"}"/>`; });
+
+  const size = { K: .47, R: .41, C: .41, N: .41, E: .41, A: .33, P: .33 };
+  for (let r = 0; r < 10; r++) for (let c = 0; c < 9; c++) {
+    const p = g.board[r][c]; if (!p) continue;
+    const [x, y] = xy(r, c), rad = G * size[p[1]], col = p[0] === "c" ? "#1d5fb8" : "#c0392b";
+    const sel = selected && selected[0] === r && selected[1] === c;
+    const checked = g.check && p === g.turn + "K";
+    s += `<g style="pointer-events:none">
+      <polygon points="${octagon(x + 1.5, y + 2, rad)}" fill="rgba(0,0,0,.25)"/>
+      <polygon points="${octagon(x, y, rad)}" fill="${checked ? "#ffd6cf" : sel ? "#fff3c4" : "#fbf2dc"}" stroke="${sel ? "#2f5d50" : col}" stroke-width="${sel ? 3.5 : 2.2}"/>
+      <polygon points="${octagon(x, y, rad - 4)}" fill="none" stroke="${col}" stroke-width=".8" opacity=".6"/>
+      <text x="${x}" y="${y + rad * 0.36}" font-size="${rad * 1.02}" text-anchor="middle" fill="${col}" font-weight="700"
+        font-family="Batang,BatangChe,Noto Serif CJK KR,Noto Serif CJK SC,Malgun Gothic,serif">${JG_TEXT[p]}</text></g>`;
+  }
+  if (selected) (g.legal[selected.join(",")] || []).forEach(([r, c]) => {
+    const [x, y] = xy(r, c);
+    s += g.board[r][c]
+      ? `<circle cx="${x}" cy="${y}" r="${G*0.47}" fill="none" stroke="rgba(30,90,70,.75)" stroke-width="4"/>`
+      : `<circle cx="${x}" cy="${y}" r="${G*0.13}" fill="rgba(30,90,70,.7)"/>`;
+  });
+  svg.innerHTML = s;
+  svg.onclick = e => {
+    const p = svgPoint(svg, e);
+    const vc = Math.round((p.x - JM) / G), vr = Math.round((p.y - JM) / G);
+    if (vr < 0 || vr > 9 || vc < 0 || vc > 8) return;
+    if (Math.hypot(p.x - (JM + vc * G), p.y - (JM + vr * G)) > G * 0.5) return;
+    onCell(flip ? 9 - vr : vr, flip ? 8 - vc : vc);
+  };
+}
+
+/* ---------------------------------------------------------- 알림음 */
+let actx;
+function beep(freq, dur){
+  if (!soundOn) return;
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = actx.createOscillator(), gn = actx.createGain();
+    o.frequency.value = freq; o.type = "sine";
+    gn.gain.setValueAtTime(.15, actx.currentTime);
+    gn.gain.exponentialRampToValueAtTime(.001, actx.currentTime + dur + .12);
+    o.connect(gn).connect(actx.destination); o.start(); o.stop(actx.currentTime + dur + .15);
+  } catch (e) {}
+}
+</script>
+</body>
+</html>

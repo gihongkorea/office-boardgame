@@ -1,0 +1,13 @@
+# Render(클라우드)에 올릴 때 쓰는 설정 파일. 사내망에서만 쓸 거면 필요 없습니다.
+services:
+  - type: web
+    name: office-boardgame
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    # 게임 상태가 메모리에 있으므로 워커는 반드시 1개(-w 1), 동시 접속은 스레드로 처리
+    startCommand: gunicorn -w 1 --threads 100 -b 0.0.0.0:$PORT server:app
+    healthCheckPath: /health
+    envVars:
+      - key: GAME_PASSWORD      # 접속 비밀번호 (Render 화면에서 직접 입력)
+        sync: false
