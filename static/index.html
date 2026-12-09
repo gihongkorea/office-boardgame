@@ -82,6 +82,9 @@
   .clock.low{background:var(--warn);color:#fff}
   .tc{font-size:12.5px;color:var(--sub);margin:-4px 0 8px}
   .badge.time{background:#e8efe9;color:var(--accent)}
+  .badge.solo{background:#efe7f7;color:#5b3f86}
+  .thinking{font-size:12.5px;color:var(--accent);animation:blink 1s infinite}
+  @keyframes blink{50%{opacity:.35}}
   svg.board{width:100%;max-width:580px;height:auto;display:block;user-select:none;touch-action:manipulation}
   .side{display:flex;flex-direction:column;gap:12px}
   .roomhead{display:flex;align-items:center;gap:8px}
@@ -134,6 +137,13 @@
           <button data-g="chess" class="on">♚ 체스</button>
           <button data-g="janggi">漢 장기</button>
         </div>
+        <div class="seg" id="modeSeg">
+          <button data-m="duo" class="on">👥 같이 하기</button>
+          <button data-m="solo">🤖 혼자 하기</button>
+        </div>
+        <select id="levelSel" class="hidden" title="컴퓨터 실력">
+          <option value="easy">쉬움</option><option value="normal" selected>보통</option><option value="hard">어려움</option>
+        </select>
         <input id="roomName" placeholder="방 이름 (비우면 자동)" maxlength="20" style="flex:1;min-width:150px">
         <button class="primary" id="btnCreate">방 만들기</button>
       </div>
@@ -297,7 +307,16 @@ document.querySelectorAll("#gameSeg button").forEach(b => b.onclick = () => {
   gameType = b.dataset.g;
   document.querySelectorAll("#gameSeg button").forEach(x => x.classList.toggle("on", x === b));
 });
-$("#btnCreate").onclick = () => socket.emit("create_room", { game_type: gameType, name: $("#roomName").value });
+let playMode = "duo";
+document.querySelectorAll("#modeSeg button").forEach(b => b.onclick = () => {
+  playMode = b.dataset.m;
+  document.querySelectorAll("#modeSeg button").forEach(x => x.classList.toggle("on", x === b));
+  $("#levelSel").classList.toggle("hidden", playMode !== "solo");
+});
+$("#btnCreate").onclick = () => socket.emit("create_room", {
+  game_type: gameType, name: $("#roomName").value,
+  level: playMode === "solo" ? $("#levelSel").value : undefined,
+});
 
 socket.on("lobby", d => {
   const list = $("#roomList");
@@ -310,6 +329,7 @@ socket.on("lobby", d => {
       return `<div class="room-card">
         <div class="top"><span class="badge ${r.game_type}">${r.game_name}</span>
           <span class="name">${esc(r.name)}</span>
+          ${r.solo ? `<span class="badge solo">🤖 혼자</span>` : ""}
           ${r.time_short ? `<span class="badge time">⏱ ${esc(r.time_short)}</span>` : ""}
           <span class="badge ${r.status==="playing"?"playing":""}">${st}</span></div>
         <div class="who">${p}</div>
@@ -400,7 +420,8 @@ function render(){
   else if (room.status === "finished") st.textContent = "대국 종료";
   else {
     const who = room.seats[g.turn] ? room.seats[g.turn].nick : "";
-    st.textContent = `${names[g.turn]} 차례 (${who})` + (g.turn === mine ? " — 내 차례!" : "");
+    st.textContent = `${names[g.turn]} 차례 (${who})` + (g.turn === mine ? " — 내 차례!" : "")
+      + (room.ai_thinking ? " — 생각 중…" : "");
     if (g.check) { st.textContent += room.game_type === "chess" ? "  체크!" : "  장군!"; st.className = "status check"; }
   }
   document.title = (room.status === "playing" && g.turn === mine ? "● 내 차례 · " : "") + room.name;
@@ -418,6 +439,12 @@ function render(){
     if (mine && room.status === "waiting") {
       const full = room.colors.every(c => room.seats[c]);
       A.push(`<button class="primary" data-a="start" ${full ? "" : "disabled"}>대국 시작</button>`);
+      if (room.ai_level) {
+        const other = room.colors.find(c => c !== mine);
+        A.push(`<button data-swap="${other}">${names[other]}(으)로 바꾸기</button>`);
+        A.push(`<select id="aiSel" title="컴퓨터 실력">${room.ai_levels.map(([k, label]) =>
+          `<option value="${k}" ${room.ai_level === k ? "selected" : ""}>🤖 ${label}</option>`).join("")}</select>`);
+      }
       A.push(`<select id="timeSel" title="시간 제한">${room.time_options.map(([k, label]) =>
         `<option value="${k}" ${room.time_control === k ? "selected" : ""}>⏱ ${label}</option>`).join("")}</select>`);
       if (room.game_type === "janggi") {
@@ -427,7 +454,7 @@ function render(){
     }
     if (mine && room.status === "finished") A.push(`<button class="primary" data-a="rematch">한 판 더 (색 바꾸기)</button>`);
   } else if (mine) {
-    A.push(`<button data-a="undo" ${room.undo_count ? "" : "disabled"}>무르기 요청</button>`);
+    A.push(`<button data-a="undo" ${room.undo_count ? "" : "disabled"}>${room.ai_level ? "무르기" : "무르기 요청"}</button>`);
     A.push(`<button data-a="draw">무승부 제안</button>`);
     if (room.game_type === "janggi") A.push(`<button data-a="pass" ${g.turn === mine && g.can_pass ? "" : "disabled"}>한수 쉼</button>`);
     A.push(`<button class="danger" data-a="resign">기권</button>`);
@@ -438,6 +465,9 @@ function render(){
   $("#actions").querySelectorAll("[data-a]").forEach(b => b.onclick = () => action(b.dataset.a));
   const sel = $("#setupSel");
   if (sel) sel.onchange = () => socket.emit("set_setup", { setup: sel.value });
+  $("#actions").querySelectorAll("[data-swap]").forEach(b => b.onclick = () => socket.emit("sit", { color: b.dataset.swap }));
+  const asel = $("#aiSel");
+  if (asel) asel.onchange = () => socket.emit("set_ai_level", { level: asel.value });
   const tsel = $("#timeSel");
   if (tsel) tsel.onchange = () => socket.emit("set_time", { mode: tsel.value });
 
@@ -464,6 +494,7 @@ function render(){
   // 도움말
   let hint = "";
   if (!mine && room.status !== "playing") hint = "위·아래 빈 자리의 [앉기]를 눌러 대국에 참가하세요. 앉지 않으면 관전합니다.";
+  else if (room.status === "waiting" && mine && room.ai_level) hint = "컴퓨터와 연습하는 방이에요. 색과 실력을 고르고 [대국 시작]을 누르세요. 무르기는 언제든 바로 돼요.";
   else if (room.status === "waiting" && mine) hint = room.colors.every(c => room.seats[c]) ? "둘 다 앉았어요. [대국 시작]을 누르세요." : "상대가 앉기를 기다리는 중이에요. 🔗 링크를 메신저로 보내 보세요.";
   else if (room.status === "playing" && mine) hint = "내 말을 누르면 갈 수 있는 곳이 점으로 표시돼요.";
   if (room.game_type === "janggi" && room.status === "waiting" && mine) hint += " 차림(마·상 배치)은 시작 전에 고를 수 있어요.";
@@ -504,7 +535,8 @@ function paintBar(el, color){
   const turn = room.status === "playing" && g.turn === color;
   el.className = "pbar" + (turn ? " turn" : "");
   let who;
-  if (s) who = `<span class="dot ${s.online ? "on" : ""}"></span><span class="nick">${esc(s.nick)}</span>${s.uid === me.uid ? " <span class='badge'>나</span>" : ""}`;
+  if (s && s.ai) who = `<span class="nick">${esc(s.nick)}</span>` + (turn && room.ai_thinking ? ` <span class="thinking">생각 중…</span>` : "");
+  else if (s) who = `<span class="dot ${s.online ? "on" : ""}"></span><span class="nick">${esc(s.nick)}</span>${s.uid === me.uid ? " <span class='badge'>나</span>" : ""}`;
   else who = room.status === "playing" ? "<i>빈 자리</i>" : `<i style="color:var(--sub)">빈 자리</i> <button class="primary" data-sit="${color}">앉기</button>`;
   const caps = g.captured[color] || [];
   const capHTML = room.game_type === "chess"

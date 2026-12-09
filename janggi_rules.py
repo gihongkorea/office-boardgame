@@ -222,7 +222,7 @@ class JanggiGame:
         g.last_move = self.last_move
         g.result = dict(self.result) if self.result else None
         g.passes_in_row = self.passes_in_row
-        g._cache = None
+        g._cache = self._cache          # 같은 국면이니 합법수 목록을 그대로 물려받음
         return g
 
     # ----------------------------------------------------------- 합법수
@@ -264,13 +264,17 @@ class JanggiGame:
         frm, to = tuple(frm), tuple(to)
         if (frm, to) not in self.legal_moves():
             return False, "그 수는 둘 수 없어요."
+        self._do(frm, to)
+        return True, None
+
+    def _do(self, frm, to):
+        """검증 없이 바로 두기 (AI 탐색용 · move()가 검증한 뒤 부름)."""
         (fr, fc), (tr, tc) = frm, to
         piece = self.board[fr][fc]
         self.board[tr][tc], self.board[fr][fc] = piece, None
         note = self._notation(piece, frm, to)
         self.passes_in_row = 0
         self._after_turn([[fr, fc], [tr, tc]], note)
-        return True, None
 
     def pass_turn(self):
         """한수 쉼: 장군을 받고 있을 때는 쉴 수 없어요."""

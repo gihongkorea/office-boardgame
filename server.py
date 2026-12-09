@@ -33,6 +33,7 @@ from flask_socketio import SocketIO, emit, join_room, leave_room
 from chess_rules import ChessGame
 from janggi_rules import JanggiGame, SETUPS
 from clock import GameClock, TIME_CONTROLS
+import ai
 
 
 def resource_path(rel):
@@ -53,6 +54,8 @@ GAME_NAMES = {"chess": "체스", "janggi": "장기"}
 MAX_ROOMS = 40
 OFFLINE_GRACE = 90          # 새로고침·잠깐 끊김은 90초까지 자리 유지
 CLAIM_AFTER = 60            # 대국 중 상대가 60초 넘게 끊기면 승리 선언 가능
+AI = "AI"                   # 컴퓨터가 앉은 자리에는 사람 token 대신 이 표시를 넣는다
+ai_gate = threading.Semaphore(1)   # AI 계산은 한 번에 하나만 (다른 대국이 느려지지 않게)
 
 lock = threading.RLock()    # 여러 요청이 동시에 와도 상태가 꼬이지 않게
 users = {}                  # token -> {"uid","nick","sid","room","online","offline_since","last_chat"}
@@ -78,6 +81,8 @@ class Room:
         self.empty_since = None
         self.time_control = "none"                       # 시간 제한 종류 (clock.py)
         self.clock = None                                # 대국 중일 때만 GameClock
+        self.ai_level = None                             # 혼자 하기 방이면 "easy"/"normal"/"hard"
+        self.ai_thinking = False
         self.game = self.new_game()
 
     def new_game(self):
@@ -99,7 +104,10 @@ class Room:
         seats = {}
         for c, t in self.seats.items():
             u = users.get(t)
-            seats[c] = {"uid": u["uid"], "nick": u["nick"], "online": u["online"]} if u else None
+            if t == AI:
+                seats[c] = {"uid": "ai", "nick": seat_nick(self, t), "online": True, "ai": True}
+            else:
+                seats[c] = {"uid": u["uid"], "nick": u["nick"], "online": u["online"]} if u else None
         seated = set(self.seats.values())
         spectators = [users[t]["nick"] for t in self.members
                       if t not in seated and users.get(t, {}).get("online")]
@@ -113,6 +121,9 @@ class Room:
             "time_control": self.time_control,
             "time_options": [[k, v["label"]] for k, v in TIME_CONTROLS.items()],
             "clock": self.clock.to_client() if self.clock else None,
+            "ai_level": self.ai_level,
+            "ai_levels": [[k, v["label"]] for k, v in ai.LEVELS.items()],
+            "ai_thinking": self.ai_thinking,
             "game": self.game.to_client(),
         }
 
@@ -120,13 +131,20 @@ class Room:
         return {
             "id": self.id, "name": self.name, "game_type": self.game_type,
             "game_name": GAME_NAMES[self.game_type], "status": self.status,
-            "players": [users[t]["nick"] if t in users else None for t in self.seats.values()],
+            "players": [seat_nick(self, t) for t in self.seats.values()],
+            "solo": bool(self.ai_level),
             "watchers": len(self.online_members()),
             "time_short": TIME_CONTROLS[self.time_control]["short"],
         }
 
 
 # ====================================================================== 보조 함수
+def seat_nick(room, t):
+    if t == AI:
+        return f"🤖 컴퓨터 ({ai.LEVELS[room.ai_level]['label']})"
+    return users[t]["nick"] if t in users else None
+
+
 def now_hm():
     return time.strftime("%H:%M")
 
@@ -308,9 +326,15 @@ def on_create_room(token, user, data):
     if len(rooms) >= MAX_ROOMS:
         return notify("방이 너무 많아요. 빈 방을 이용해 주세요.")
     name = clean_text(data.get("name"), 20) or f"{user['nick']}의 {GAME_NAMES[game_type]}"
+    solo = data.get("level") in ai.LEVELS
+    if solo and not clean_text(data.get("name"), 20):
+        name = f"{user['nick']}의 {GAME_NAMES[game_type]} 연습"
     room = Room(uuid.uuid4().hex[:6], name, game_type)
     rooms[room.id] = room
     room.seats[room.colors[0]] = token          # 만든 사람은 먼저 두는 쪽 자리에 앉힘
+    if solo:                                     # 혼자 하기: 상대 자리에 컴퓨터
+        room.ai_level = data["level"]
+        room.seats[room.colors[1]] = AI
     enter_room(token, user, room)
 
 
@@ -350,9 +374,18 @@ def on_sit(token, user, data):
     color = data.get("color")
     if room.status == "playing":
         return notify("대국 중에는 자리를 바꿀 수 없어요.")
-    if color not in room.seats or room.seats[color] not in (None, token):
-        return notify("이미 다른 사람이 앉아 있어요.")
+    if color not in room.seats:
+        return
     old = room.color_of(token)
+    if room.seats[color] == AI and old:          # 혼자 하기: 컴퓨터와 색 바꾸기
+        room.seats[old], room.seats[color] = AI, token
+        if room.game_type == "janggi":
+            room.setups = {"c": room.setups["h"], "h": room.setups["c"]}
+            room.game = room.new_game()
+        push_room(room)
+        return push_lobby()
+    if room.seats[color] not in (None, token):
+        return notify("이미 다른 사람이 앉아 있어요.")
     if old:
         room.seats[old] = None
     room.seats[color] = token
@@ -400,6 +433,18 @@ def on_set_time(token, user, data):
         push_lobby()
 
 
+@socketio.on("set_ai_level")
+@need_user
+def on_set_ai_level(token, user, data):
+    room = my_room(user)
+    level = data.get("level")
+    if not room.ai_level or level not in ai.LEVELS or room.status == "playing" or not room.color_of(token):
+        return
+    room.ai_level = level
+    push_room(room)
+    push_lobby()
+
+
 @socketio.on("start")
 @need_user
 def on_start(token, user, data):
@@ -414,8 +459,9 @@ def on_start(token, user, data):
                   if room.time_control != "none" else None)
     names = room.game.color_names
     first, second = room.colors
-    system_msg(room, f"대국 시작! {names[first]} {users[room.seats[first]]['nick']} vs "
-                     f"{names[second]} {users[room.seats[second]]['nick']}")
+    system_msg(room, f"대국 시작! {names[first]} {seat_nick(room, room.seats[first])} vs "
+                     f"{names[second]} {seat_nick(room, room.seats[second])}")
+    maybe_ai_turn(room)
     push_room(room)
     push_lobby()
 
@@ -485,7 +531,57 @@ def after_turn(room, snapshot):
     if room.clock and not room.game.result:
         room.clock.switch(room.game.turn)
     finish_if_over(room)
+    maybe_ai_turn(room)
     push_room(room)
+
+
+# ====================================================================== 컴퓨터 차례
+def maybe_ai_turn(room):
+    """지금 차례가 컴퓨터면 백그라운드에서 생각을 시작시킨다."""
+    if room.status == "playing" and room.seats.get(room.game.turn) == AI and not room.ai_thinking:
+        room.ai_thinking = True
+        socketio.start_background_task(ai_worker, room.id, room.game, len(room.game.history))
+
+
+def ai_worker(room_id, game_ref, ply):
+    """① 판을 복사해 들고 ② 전체 잠금(lock) 밖에서 생각하고 ③ 그 사이 판이 바뀌지 않았으면 둔다.
+    생각하는 동안에도 다른 사람들의 요청은 계속 처리된다."""
+    started = time.monotonic()
+    try:
+        with ai_gate:                                   # AI 계산은 줄을 서서 하나씩
+            with lock:
+                room = rooms.get(room_id)
+                if not still_valid(room, game_ref, ply):
+                    return
+                snapshot, level = game_ref.clone(), room.ai_level
+            answer = ai.choose_move(snapshot, level)    # ← 오래 걸리는 부분 (잠금 밖)
+        socketio.sleep(max(0.0, 0.6 - (time.monotonic() - started)))   # 너무 빨리 두면 어색해서
+        with lock:
+            room = rooms.get(room_id)
+            if not still_valid(room, game_ref, ply):    # 그새 무르기·기권 등으로 판이 바뀌었으면 버림
+                return
+            room.ai_thinking = False
+            if check_timeout(room):
+                return
+            before = room.game.clone()
+            if answer == "pass":
+                ok, _ = room.game.pass_turn()
+            else:
+                ok, _ = room.game.move(*answer)
+            if ok:
+                after_turn(room, before)
+            else:
+                push_room(room)
+    finally:
+        with lock:
+            room = rooms.get(room_id)
+            if room and room.game is game_ref and len(game_ref.history) == ply:
+                room.ai_thinking = False                # 실패했을 때 '생각 중'이 남지 않게
+
+
+def still_valid(room, game_ref, ply):
+    return (room is not None and room.status == "playing" and room.game is game_ref
+            and len(game_ref.history) == ply and room.seats.get(game_ref.turn) == AI)
 
 
 def check_timeout(room):
@@ -528,6 +624,8 @@ def on_claim(token, user, data):
     """상대가 1분 넘게 접속이 끊겨 있으면 승리를 선언할 수 있다."""
     room, color = playing_color(token, user)
     other = [c for c in room.colors if c != color][0]
+    if room.seats[other] == AI:
+        return notify("컴퓨터는 언제나 접속해 있어요.")
     ou = users.get(room.seats[other])
     if ou and ou["online"]:
         return notify("상대가 접속해 있어요.")
@@ -549,10 +647,41 @@ def on_offer(token, user, data):
         return
     if kind == "undo" and not undo_plies(room, color):
         return notify("무를 수가 없어요.")
+    other = [c for c in room.colors if c != color][0]
+    if room.seats[other] == AI:                  # 컴퓨터 상대: 바로 대답
+        return ai_answer_offer(room, kind, color)
     room.offer = {"kind": kind, "from": color}
     label = "무승부" if kind == "draw" else "무르기"
     system_msg(room, f"{user['nick']}님이 {label}를 요청했어요.")
     push_room(room)
+
+
+def ai_answer_offer(room, kind, requester):
+    """연습용이니 무르기는 언제나 받아 주고, 무승부는 컴퓨터가 불리할 때만 받는다."""
+    ai_color = [c for c in room.colors if c != requester][0]
+    if kind == "draw":
+        if ai.wants_draw(room.game, ai_color):
+            room.game.end(None, "합의 무승부")
+            finish_if_over(room)
+        else:
+            system_msg(room, "🤖 컴퓨터가 무승부를 거절했어요. 아직 해볼 만하대요!")
+        return push_room(room)
+    do_undo(room, requester)
+    push_room(room)
+
+
+def do_undo(room, requester):
+    plies = undo_plies(room, requester)
+    if not plies:
+        return
+    for _ in range(plies - 1):
+        room.undo_stack.pop()
+    room.game = room.undo_stack.pop()
+    room.ai_thinking = False                     # 생각 중이던 컴퓨터의 답은 버려진다
+    if room.clock:
+        room.clock.restart_turn(room.game.turn)
+    system_msg(room, f"무르기 — {plies}수 되돌렸어요.")
+    maybe_ai_turn(room)
 
 
 def undo_plies(room, requester):
@@ -576,14 +705,7 @@ def on_respond(token, user, data):
         room.game.end(None, "합의 무승부")
         finish_if_over(room)
     else:
-        plies = undo_plies(room, offer["from"])
-        if plies:
-            for _ in range(plies - 1):
-                room.undo_stack.pop()
-            room.game = room.undo_stack.pop()
-            if room.clock:
-                room.clock.restart_turn(room.game.turn)
-            system_msg(room, f"무르기 승낙 — {plies}수 되돌렸어요.")
+        do_undo(room, offer["from"])
     push_room(room)
 
 

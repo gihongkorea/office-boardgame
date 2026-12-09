@@ -117,7 +117,7 @@ class ChessGame:
         g.last_move = self.last_move
         g.result = dict(self.result) if self.result else None
         g.repetition = dict(self.repetition)
-        g._cache = None
+        g._cache = self._cache          # 같은 국면이니 합법수 목록을 그대로 물려받음
         return g
 
     @classmethod
