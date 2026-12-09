@@ -207,9 +207,12 @@ def leave_current_room(token, user, announce=True):
     room.members.discard(token)
     if user.get("sid"):
         socketio.server.leave_room(user["sid"], room.id, namespace="/")
+    if not room.members:                            # 마지막 사람이 나갔으면 방을 바로 지운다
+        rooms.pop(room.id, None)
+        return
     if announce:
         system_msg(room, f"{user['nick']}님이 나갔어요.")
-    if not room.online_members():
+    if not room.online_members():                   # 남은 사람이 모두 끊김(새로고침 등) → 90초 유예
         room.empty_since = time.time()
     push_room(room)
 
